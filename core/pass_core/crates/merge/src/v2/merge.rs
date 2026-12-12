@@ -835,6 +835,8 @@ pub fn merge_account_collections(
     remote: Vec<PasswordAccount>,
 ) -> Vec<PasswordAccount> {
     let mut merged: Vec<PasswordAccount> = Vec::new();
+    // 用稳定身份索引定位已有记录，避免大库合并对每条账号扫描整个结果集。
+    let mut index_by_id: BTreeMap<(bool, String), usize> = BTreeMap::new();
     for account in local.into_iter().chain(remote) {
         let normalized = normalize_account_shape(account);
         let account_id = normalized.account_id.trim().to_string();
@@ -842,22 +844,16 @@ pub fn merge_account_collections(
         if account_id.is_empty() && record_id.is_empty() {
             continue;
         }
-        if let Some(existing_index) = merged.iter().position(|candidate| {
-            let candidate_account_id = candidate.account_id.trim();
-            let candidate_record_id = candidate.resolved_record_id();
-            // A stable recordId is authoritative. Only records with no stable
-            // id at all may use the historical accountId fallback.
-            if !record_id.is_empty() {
-                candidate_record_id == record_id
-            } else {
-                candidate_record_id.is_empty()
-                    && !account_id.is_empty()
-                    && candidate_account_id == account_id
-            }
-        }) {
+        let key = if record_id.is_empty() {
+            (false, account_id)
+        } else {
+            (true, record_id)
+        };
+        if let Some(&existing_index) = index_by_id.get(&key) {
             let existing = merged[existing_index].clone();
             merged[existing_index] = merge_same_account(existing, normalized);
         } else {
+            index_by_id.insert(key, merged.len());
             merged.push(normalized);
         }
     }
