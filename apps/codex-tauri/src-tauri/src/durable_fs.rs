@@ -14,6 +14,11 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    move_windows(from, to, 0x1 | 0x8)
+}
+
+#[cfg(windows)]
+fn move_windows(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
@@ -35,21 +40,70 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 
     let from = wide_path(from)?;
     let to = wide_path(to)?;
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
     // SAFETY: Both arguments are live, NUL-terminated UTF-16 strings. Windows
     // only borrows these buffers for the duration of this synchronous call.
-    let result = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
+    let result = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) };
     if result == 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+/// 将完整恢复目录一次发布，系统调用保证目标存在时拒绝覆盖。
+pub fn publish_new_directory(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        // 不设置 REPLACE_EXISTING，避免目标检查与发布之间的竞争覆盖。
+        move_windows(from, to, 0x8)
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let from = CString::new(from.as_os_str().as_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let to = CString::new(to.as_os_str().as_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        #[cfg(target_os = "linux")]
+        let result = {
+            extern "C" {
+                fn renameat2(
+                    olddir: i32,
+                    old: *const std::ffi::c_char,
+                    newdir: i32,
+                    new: *const std::ffi::c_char,
+                    flags: u32,
+                ) -> i32;
+            }
+            // 安全：路径均以 NUL 结尾，系统调用仅在调用期间借用；1 为 RENAME_NOREPLACE。
+            unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 1) }
+        };
+        #[cfg(target_os = "macos")]
+        let result = {
+            extern "C" {
+                fn renamex_np(
+                    old: *const std::ffi::c_char,
+                    new: *const std::ffi::c_char,
+                    flags: u32,
+                ) -> i32;
+            }
+            // 安全：同上；4 为 RENAME_EXCL，原子拒绝已有目标。
+            unsafe { renamex_np(from.as_ptr(), to.as_ptr(), 4) }
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (from, to);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "当前平台不支持安全发布恢复目录",
+        ))
     }
 }
 
@@ -118,6 +172,27 @@ mod tests {
         fs::write(&target, b"original").unwrap();
         assert!(replace_file(&dir.join("missing"), &target).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"original");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_directory_publish_never_overwrites_existing_targets() {
+        let dir = test_dir();
+        let staging = dir.join("staging");
+        let target = dir.join("target");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("value"), b"restored").unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(publish_new_directory(&staging, &target).is_err());
+        assert!(!target.join("value").exists());
+        fs::remove_dir(&target).unwrap();
+        fs::write(&target, b"existing").unwrap();
+        assert!(publish_new_directory(&staging, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+        fs::remove_file(&target).unwrap();
+        publish_new_directory(&staging, &target).unwrap();
+        assert_eq!(fs::read(target.join("value")).unwrap(), b"restored");
+        assert!(!staging.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use tauri::{AppHandle, Manager};
+use zeroize::Zeroizing;
 
 use crate::{local_vault, vault_key};
 
@@ -105,7 +106,7 @@ struct AppLockRecord {
 struct SessionInner {
     unlocked: bool,
     /// Session key used to decrypt sync secrets while unlocked (32 bytes).
-    session_key: Option<[u8; KEY_LEN]>,
+    session_key: Option<Zeroizing<[u8; KEY_LEN]>>,
     last_activity_ms: i64,
     /// When the main window last lost focus while OnBackground is active.
     /// `None` means the window is currently focused (or focus is irrelevant).
@@ -215,6 +216,26 @@ struct ProtectionBackup {
     version: u32,
     lock: AppLockRecord,
     files: std::collections::BTreeMap<String, vault_key::WrappedKey>,
+    integrity: vault_key::WrappedKey,
+}
+
+impl ProtectionBackup {
+    /// 文件名、文件密文和锁参数一起认证，拒绝删文件、调换文件名或篡改参数。
+    fn manifest_digest(&self) -> Result<Vec<u8>, String> {
+        let bytes = serde_json::to_vec(&(self.version, &self.lock, &self.files))
+            .map_err(|e| e.to_string())?;
+        Ok(Sha256::digest(bytes).to_vec())
+    }
+}
+
+/// 仅清理本次新建的恢复临时目录；成功发布后原临时路径已经不存在。
+struct RestoreStaging(PathBuf);
+
+impl Drop for RestoreStaging {
+    fn drop(&mut self) {
+        vault_key::clear(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn backup_before_protection(
@@ -255,7 +276,7 @@ fn backup_before_protection(
             if !kind.is_file() {
                 continue;
             }
-            let bytes = if name == "pass-tauri.db" {
+            let bytes = Zeroizing::new(if name == "pass-tauri.db" {
                 // 用 SQLite 一致性快照包含 WAL 中已提交的修改。
                 let temporary = root.join(format!(".backup-{}.tmp", uuid::Uuid::new_v4()));
                 let conn = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
@@ -266,7 +287,7 @@ fn backup_before_protection(
                 result?
             } else {
                 std::fs::read(&path).map_err(|e| e.to_string())?
-            };
+            });
             let relative = path
                 .strip_prefix(root)
                 .map_err(|e| e.to_string())?
@@ -278,11 +299,13 @@ fn backup_before_protection(
     }
     let mut files = std::collections::BTreeMap::new();
     collect(data_dir, data_dir, master, &mut files)?;
-    let backup = ProtectionBackup {
-        version: 1,
+    let mut backup = ProtectionBackup {
+        version: 2,
         lock: record.clone(),
         files,
+        integrity: vault_key::wrap(master, &[])?,
     };
+    backup.integrity = vault_key::wrap(master, &backup.manifest_digest()?)?;
     let target = data_dir.join("protected-backups").join(format!(
         "before-key-protection-{}.json",
         uuid::Uuid::new_v4()
@@ -303,47 +326,77 @@ pub fn restore_protection_backup(
     let backup: ProtectionBackup =
         serde_json::from_slice(&std::fs::read(backup).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    if backup.version != 1 {
+    if backup.version != 2 {
         return Err("恢复备份版本不支持".into());
     }
     let salt = STANDARD
         .decode(&backup.lock.salt_b64)
         .map_err(|e| e.to_string())?;
-    let key = derive_key(password, &salt, backup.lock.iterations)?;
-    if verifier_from_key(&key) != backup.lock.verifier_b64 {
+    let key = Zeroizing::new(derive_key(password, &salt, backup.lock.iterations)?);
+    if !timing_eq(
+        verifier_from_key(&key).as_bytes(),
+        backup.lock.verifier_b64.as_bytes(),
+    ) {
         return Err("恢复备份主密码错误".into());
     }
-    if target.exists() {
+    let authenticated = vault_key::unwrap(&key, &backup.integrity)?;
+    if !timing_eq(&authenticated, &backup.manifest_digest()?) {
+        return Err("恢复备份清单认证失败，拒绝恢复不完整或被修改的数据".into());
+    }
+    let target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(target)
+    };
+    if target.symlink_metadata().is_ok() {
         return Err("恢复目标必须是新的空路径".into());
     }
     // 先全部认证解密，再创建目标，错误密码或损坏备份不能留下半份恢复结果。
     let mut files = Vec::new();
     for (name, wrapped) in backup.files {
         let relative = Path::new(&name);
-        if relative
-            .components()
-            .any(|value| !matches!(value, std::path::Component::Normal(_)))
+        if name.is_empty()
+            || relative
+                .components()
+                .any(|value| !matches!(value, std::path::Component::Normal(_)))
         {
             return Err("备份含越界路径".into());
         }
         files.push((relative.to_path_buf(), vault_key::unwrap(&key, &wrapped)?));
     }
-    std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
+    let parent = target.parent().ok_or("恢复目标没有父目录")?;
+    let staging_path = parent.join(format!(".pass-restore-{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&staging_path).map_err(|e| format!("创建恢复临时目录失败: {e}"))?;
+    let staging = RestoreStaging(staging_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staging.0, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
     for (name, bytes) in files {
-        local_vault::write_private_atomically(&target.join(name), &bytes)?;
+        local_vault::write_private_atomically(&staging.0.join(name), &bytes)?;
     }
     // 完成后立即保护旧格式备份中的数据密钥。
-    let data_key = local_vault::load_or_create_key(target)?;
+    let data_key = Zeroizing::new(local_vault::load_or_create_key(&staging.0)?);
     let mut record = backup.lock;
     record.enabled = true;
     record.unprotected_vault_key = None;
-    record.wrapped_vault_key = Some(vault_key::wrap(&key, &data_key)?);
-    save_record(target, &record)?;
-    remove_raw_vault_key(target)?;
+    record.wrapped_vault_key = Some(vault_key::wrap(&key, data_key.as_ref())?);
+    save_record(&staging.0, &record)?;
+    remove_raw_vault_key(&staging.0)?;
+    crate::durable_fs::publish_new_directory(&staging.0, &target).map_err(|e| e.to_string())?;
+    crate::durable_fs::sync_directory(parent).map_err(|e| e.to_string())?;
+    eprintln!("主密码加密备份已完整恢复到新目录: {}", target.display());
     Ok(())
 }
 
 fn derive_key(password: &str, salt: &[u8], iterations: u32) -> Result<[u8; KEY_LEN], String> {
+    if salt.len() != SALT_LEN || !(100_000..=2_000_000).contains(&iterations) {
+        return Err("锁配置的派生参数无效".into());
+    }
     let mut key = [0u8; KEY_LEN];
     pbkdf2::<HmacSha256>(password.as_bytes(), salt, iterations, &mut key)
         .map_err(|e| format!("PBKDF2 failed: {e}"))?;
@@ -496,7 +549,7 @@ impl AppLockState {
         remove_raw_vault_key(data_dir)?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.unlocked = true;
-        guard.session_key = Some(key);
+        guard.session_key = Some(Zeroizing::new(key));
         guard.last_activity_ms = now_ms();
         guard.blurred_since_ms = None;
         drop(guard);
@@ -556,7 +609,7 @@ impl AppLockState {
         remove_raw_vault_key(data_dir)?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.unlocked = true;
-        guard.session_key = Some(key);
+        guard.session_key = Some(Zeroizing::new(key));
         guard.last_activity_ms = now_ms();
         drop(guard);
         if secrets_path(data_dir).is_file() {
@@ -569,10 +622,7 @@ impl AppLockState {
     #[cfg(target_os = "macos")]
     pub fn store_biometric_key(&self, app: &AppHandle) -> Result<(), String> {
         let key = self.session_key()?;
-        let dir = app
-            .path()
-            .app_local_data_dir()
-            .map_err(|e| format!("解析应用数据目录失败: {e}"))?;
+        let dir = crate::app_data_dir(app)?;
         run_biometric_helper_cmd(
             app,
             &["--store", &biometric_service(&dir)],
@@ -624,7 +674,7 @@ impl AppLockState {
         )?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.unlocked = true;
-        guard.session_key = Some(key);
+        guard.session_key = Some(Zeroizing::new(key));
         guard.last_activity_ms = now_ms();
         drop(guard);
         Ok(self.public_state(data_dir))
@@ -641,10 +691,7 @@ impl AppLockState {
 
     #[cfg(target_os = "macos")]
     pub fn clear_biometric_key(&self, app: &AppHandle) -> Result<(), String> {
-        let dir = app
-            .path()
-            .app_local_data_dir()
-            .map_err(|e| format!("解析应用数据目录失败: {e}"))?;
+        let dir = crate::app_data_dir(app)?;
         let _ = std::fs::remove_file(dir.join(BIOMETRIC_SESSION_FILE));
         run_biometric_helper_cmd(app, &["--delete", &biometric_service(&dir)], None)?;
         let _ = std::fs::remove_file(dir.join("biometric-keychain-ready"));
@@ -764,7 +811,7 @@ impl AppLockState {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.unlocked = true;
-            guard.session_key = Some(old_key);
+            guard.session_key = Some(Zeroizing::new(old_key));
         }
         let has_sealed_secrets = secrets_path(data_dir).is_file();
         let (token, encryption_key) = self.open_sync_secrets(data_dir)?;
@@ -803,7 +850,7 @@ impl AppLockState {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.unlocked = true;
-            guard.session_key = Some(new_key);
+            guard.session_key = Some(Zeroizing::new(new_key));
             guard.last_activity_ms = now_ms();
         }
         if has_sealed_secrets {
@@ -826,6 +873,8 @@ impl AppLockState {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .session_key
+            .as_ref()
+            .map(|key| **key)
             .ok_or_else(|| "未解锁，无法访问加密密钥".to_string())
     }
 
@@ -1092,7 +1141,54 @@ mod tests {
         let restored = dir.with_extension("restored");
         assert!(restore_protection_backup(&backup, &restored, "wrong").is_err());
         assert!(!restored.exists());
+        let original_backup = std::fs::read(&backup).unwrap();
+        let mut tampered: ProtectionBackup = serde_json::from_slice(&original_backup).unwrap();
+        let removed = tampered.files.remove("record.enc").unwrap();
+        tampered.files.insert("renamed.enc".into(), removed);
+        let tampered_path = dir.join("tampered-backup.json");
+        std::fs::write(&tampered_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(restore_protection_backup(&tampered_path, &restored, " master ").is_err());
+        assert!(!restored.exists());
+        let parent_file = dir.join("not-a-directory");
+        std::fs::write(&parent_file, b"preserve").unwrap();
+        assert!(
+            restore_protection_backup(&backup, &parent_file.join("restored"), " master ").is_err()
+        );
+        assert_eq!(std::fs::read(&parent_file).unwrap(), b"preserve");
+        // 制造目录和文件的冲突；即使失败发生在部分文件落盘后也不能发布目标。
+        let mut conflicting: ProtectionBackup = serde_json::from_slice(&original_backup).unwrap();
+        conflicting.files.insert(
+            "record.enc/child".into(),
+            vault_key::wrap(
+                &derive_key(
+                    " master ",
+                    &STANDARD.decode(&conflicting.lock.salt_b64).unwrap(),
+                    conflicting.lock.iterations,
+                )
+                .unwrap(),
+                b"synthetic-child",
+            )
+            .unwrap(),
+        );
+        let master = derive_key(
+            " master ",
+            &STANDARD.decode(&conflicting.lock.salt_b64).unwrap(),
+            conflicting.lock.iterations,
+        )
+        .unwrap();
+        conflicting.integrity =
+            vault_key::wrap(&master, &conflicting.manifest_digest().unwrap()).unwrap();
+        std::fs::write(&tampered_path, serde_json::to_vec(&conflicting).unwrap()).unwrap();
+        let failed_target = dir.join("failed-restore");
+        assert!(restore_protection_backup(&tampered_path, &failed_target, " master ").is_err());
+        assert!(!failed_target.exists());
+        assert!(std::fs::read_dir(&dir).unwrap().all(|item| !item
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".pass-restore-")));
         restore_protection_backup(&backup, &restored, " master ").unwrap();
+        assert!(restore_protection_backup(&backup, &restored, " master ").is_err());
         assert!(!restored.join(local_vault::KEY_FILE).exists());
         let restored_state = AppLockState::default();
         restored_state.unlock(&restored, " master ").unwrap();
@@ -1114,6 +1210,13 @@ mod tests {
             vault_key::clear(path);
             std::fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    #[test]
+    fn malformed_derivation_parameters_fail_before_expensive_work() {
+        assert!(derive_key("synthetic", &[0; SALT_LEN], 0).is_err());
+        assert!(derive_key("synthetic", &[0; SALT_LEN], u32::MAX).is_err());
+        assert!(derive_key("synthetic", &[0; 8], PBKDF2_ITERS).is_err());
     }
 
     #[test]

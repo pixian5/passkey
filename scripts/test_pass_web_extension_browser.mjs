@@ -186,7 +186,7 @@ try {
   await syncWeb();
   for (const account of [await only(reopened), (await web("get_app_state")).activeAccounts[0]]) {
     assert.deepEqual(account.folderIds, [folderB.id]);
-    assert.ok(account.folderMemberships.some((item) => item.folderId === folderA.id && item.isDeleted));
+    assert.equal(account.folderMembershipStates[folderA.id.toLowerCase()].isDeleted, true);
   }
   const another = await ext(reopened, "create_account", {
     input: { sites: ["order-sync.invalid"], username: "order-user", password: "synthetic-order" },
