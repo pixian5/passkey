@@ -42,6 +42,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pass-merge-wasm"
+version = "2.2.7"
+dependencies = [
+ "pass-merge",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pass-storage"
 version = "2.2.7"
 

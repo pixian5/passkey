@@ -18,7 +18,8 @@ import {
   mergeFolderCollections as mergeFolderCollectionsCore,
   mergePasskeyCollections as mergePasskeyCollectionsCore,
   reconcileAccountFolders as reconcileAccountFoldersCore,
-} from "../../core/pass_core/js/sync_merge_core.js";
+  initializeMergeEngine,
+} from "../../core/pass_core/js/wasm_merge_engine.js";
 import {
   appendHistoryEntry,
   ensureDataStorageReady,
@@ -310,6 +311,7 @@ function renderOptionsVersion() {
 }
 
 async function init() {
+  await initializeMergeEngine();
   renderOptionsVersion();
   logOptions("options ready", { version: PASS_EXTENSION_VERSION });
   chrome.runtime.onMessage.addListener(handleRuntimeMessage);

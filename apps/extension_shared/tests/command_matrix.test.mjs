@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
+import { readFileSync } from "node:fs";
+import { initializeMergeEngine } from "../../extension_chrome_web/wasm_merge_engine.js";
 import { fileURLToPath } from "node:url";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+await initializeMergeEngine(readFileSync(path.join(repositoryRoot, "apps/extension_chrome_web/dist/wasm/pass_merge_wasm.wasm")));
 
 test("三端命令矩阵检查通过", () => {
   const script = path.join(repositoryRoot, "scripts/check_command_matrix.mjs");

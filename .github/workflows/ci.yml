@@ -21,6 +21,10 @@ jobs:
           cache: npm
           cache-dependency-path: apps/extension_shared/package-lock.json
       - run: node ../../scripts/version.mjs check
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: node ../../scripts/build-merge-wasm.mjs
       - run: npm ci
       - run: npm test
       - run: npm run build
@@ -53,6 +57,12 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build -p pass-merge --bin pass-merge-cli --locked
       - run: node js/check_merge_parity.mjs
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: node ../../scripts/build-merge-wasm.mjs
+      - name: 原生与 WebAssembly 合并对拍
+        run: PASS_MERGE_WASM="$PWD/target/wasm32-unknown-unknown/release/pass_merge_wasm.wasm" node js/check_merge_parity.mjs
       - run: cargo build -p pass-core-ffi --release --locked
       - run: ../../scripts/check_domain_ffi.sh
 
@@ -80,6 +90,15 @@ jobs:
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew testDebugUnitTest assembleDebug
+
+  safari-unsigned:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: zsh apps/extension_safari/scripts/build_signed_safari.sh --unsigned
 
   desktop-tauri:
     strategy:

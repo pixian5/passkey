@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { initializeMergeEngine } from "../../extension_chrome_web/wasm_merge_engine.js";
+await initializeMergeEngine(readFileSync(new URL("../../extension_chrome_web/dist/wasm/pass_merge_wasm.wasm", import.meta.url)));
 
 const storage = new Map();
 globalThis.chrome = {

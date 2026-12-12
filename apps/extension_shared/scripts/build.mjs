@@ -1,5 +1,5 @@
 import path from "node:path";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile, cp } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import esbuild from "esbuild";
 
@@ -91,6 +91,8 @@ async function main() {
   }
 
   await esbuild.build(buildOptions);
+  // Safari 直接打包 dist，运行时从相同子目录加载共享合并模块。
+  await cp(path.join(rootDir, "wasm"), path.join(outDir, "wasm"), { recursive: true });
   console.log(`Built shared extension bundles to dist/ (version ${version}).`);
 }
 

@@ -1,4 +1,4 @@
-import { mergeSyncPayloads, evaluateSyncSafety } from "./sync_merge_core.js";
+import { initializeMergeEngine, mergeSyncPayloads, evaluateSyncSafety } from "./wasm_merge_engine.js";
 import { syncAliasGroups } from "./sync_alias_core.js";
 import { accountsToBrowserCsv, browserCsvToAccountDrafts, escapeCsvCell, buildCsv } from "./csv_core.js";
 import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, restoreAccountFields, setAccountPinned, markFolderMembership, FIXED_NEW_ACCOUNT_FOLDER_ID } from "./vault_mutate_core.js";
@@ -29,6 +29,10 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
   const now = () => Date.now();
   const id = (prefix) => {
     const uuid = globalThis.crypto?.randomUUID?.();
+    if (prefix === "account") {
+      if (!uuid) throw new Error("当前环境缺少安全随机标识生成能力");
+      return uuid;
+    }
     return `${prefix || "record"}-${uuid || `${now()}-${Math.random().toString(36).slice(2)}`}`;
   };
   const text = (value) => String(value ?? "").trim();
@@ -693,6 +697,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
   };
 
   const invokeCommand = async (command, args = {}) => {
+    await initializeMergeEngine();
     storePromise = null;
     const lock = await refreshLock();
     if (lock.enabled && lock.locked && !lockExemptCommands.has(command)) {

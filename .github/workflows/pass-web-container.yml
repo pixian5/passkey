@@ -40,6 +40,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - uses: dtolnay/rust-toolchain@1.86.0
+        with:
+          components: rustfmt
+          targets: wasm32-unknown-unknown
+      - run: node scripts/build-merge-wasm.mjs
       - name: 准备无窗口浏览器验收
         run: |
           google-chrome --version
@@ -48,9 +53,6 @@ jobs:
           npm --prefix apps/extension_shared ci
           npm --prefix apps/extension_shared run build
           cp apps/extension_shared/dist/*.js apps/extension_chrome_web/dist/
-      - uses: dtolnay/rust-toolchain@1.86.0
-        with:
-          components: rustfmt
       - name: 检查网页后端回归
         run: |
           cargo fmt --manifest-path apps/pass-web/Cargo.toml --check

@@ -6,6 +6,7 @@ members = [
   "crates/transport",
   "crates/csvio",
   "crates/ffi",
+  "crates/wasm",
 ]
 resolver = "2"
 

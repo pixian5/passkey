@@ -48,7 +48,7 @@ const cargoTargets = [
 const cargoLockPackageTargets = [
   ["apps/codex-tauri/src-tauri/Cargo.lock", ["codex-tauri", "pass-csvio", "pass-domain", "pass-merge"]],
   ["apps/pass-web/Cargo.lock", ["pass-web", "pass-csvio", "pass-domain", "pass-merge"]],
-  ["core/pass_core/Cargo.lock", ["pass-core-ffi", "pass-csvio", "pass-domain", "pass-merge", "pass-storage", "pass-transport"]],
+  ["core/pass_core/Cargo.lock", ["pass-core-ffi", "pass-csvio", "pass-domain", "pass-merge", "pass-merge-wasm", "pass-storage", "pass-transport"]],
 ];
 
 const coreWorkspaceCargoTarget = "core/pass_core/Cargo.toml";

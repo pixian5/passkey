@@ -23,7 +23,8 @@ import {
   mergeFolderCollections as mergeFolderCollectionsCore,
   mergePasskeyCollections as mergePasskeyCollectionsCore,
   reconcileAccountFolders as reconcileAccountFoldersCore,
-} from "../../core/pass_core/js/sync_merge_core.js";
+  initializeMergeEngine,
+} from "../../core/pass_core/js/wasm_merge_engine.js";
 import {
   appendHistoryEntry,
   disableDataEncryption,
@@ -237,6 +238,7 @@ async function migrateLegacySelfHostedServerSettings() {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
+  await initializeMergeEngine();
   const stored = await chrome.storage.local.get([STORAGE_KEY_DEVICE_NAME]);
 
   if (!stored[STORAGE_KEY_DEVICE_NAME]) {
@@ -251,7 +253,7 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 
 void ensureDataStorageReady().catch(() => {});
-void ensurePasskeyStorageShape().catch(() => {});
+void initializeMergeEngine().then(() => ensurePasskeyStorageShape()).catch(() => {});
 ensureActionContextMenu();
 void scheduleAutoSyncAlarm();
 void injectExistingTabScripts();
@@ -444,6 +446,7 @@ async function runManagedSync({
 }
 
 async function runAutoSyncInternal(syncSessionId = createSyncIdempotencyKey(), options = {}) {
+  if (typeof initializeMergeEngine === "function") await initializeMergeEngine();
   let mode = ["remoteOverwriteLocal", "localOverwriteRemote"].includes(options.mode)
     ? options.mode : SYNC_MODE_MERGE;
   const dryRun = Boolean(options.dryRun);
@@ -957,6 +960,7 @@ async function buildRemoteSyncTargetsFromStorage() {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
+    await initializeMergeEngine();
     if (!isTrustedExtensionMessageSender(sender, chrome.runtime.id)) {
       sendResponse({ ok: false, error: "拒绝来自其他扩展或网页的消息" });
       return;

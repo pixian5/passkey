@@ -11,6 +11,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { initializeMergeEngine, mergeSyncPayloads as mergeWasm } from "./wasm_merge_engine.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -156,7 +157,11 @@ function runRustMerge(local, remote) {
   if (result.status !== 0) {
     throw new Error(`rust merge failed: ${result.stderr || result.stdout}`);
   }
-  return JSON.parse(result.stdout);
+  const merged = JSON.parse(result.stdout);
+  if (process.env.PASS_MERGE_WASM) {
+    assert.deepEqual(mergeWasm(local, remote), merged, "WebAssembly 与原生 Rust 结果不一致");
+  }
+  return merged;
 }
 
 function deterministicRandom(seed) {
@@ -462,4 +467,7 @@ function main() {
   console.log("merge parity OK: JS sync_merge_core ↔ Rust pass-merge v2 (48 deterministic property cases)");
 }
 
+if (process.env.PASS_MERGE_WASM) {
+  await initializeMergeEngine(fs.readFileSync(process.env.PASS_MERGE_WASM));
+}
 main();
