@@ -43,6 +43,9 @@ object PassProviderRepository {
         context: Context,
         request: BeginCreateCredentialRequest,
     ): BeginCreateCredentialResponse {
+        if (request.type != androidx.credentials.PasswordCredential.TYPE_PASSWORD_CREDENTIAL) {
+            return BeginCreateCredentialResponse()
+        }
         Log.i(TAG, "beginCreateCredential type=${request.type}")
         val intent = Intent(context, PassCredentialSettingsActivity::class.java).apply {
             putExtra(EXTRA_ACTION, ACTION_CREATE)
@@ -120,13 +123,10 @@ object PassProviderRepository {
      * If the file is missing, copies the bundled asset once (dev convenience).
      */
     fun loadDemoAccounts(context: Context): List<DemoAccount> {
-        ensureDemoVaultSeeded(context)
-        val file = File(context.filesDir, DEMO_VAULT_FILE)
-        if (!file.isFile) return emptyList()
         return try {
-            parseDemoVault(file.readText())
+            parseDemoVault(AndroidVault.index(context).toString())
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to parse demo vault: ${e.message}")
+            Log.w(TAG, "读取加密保险库索引失败")
             emptyList()
         }
     }
