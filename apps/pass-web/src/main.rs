@@ -3476,6 +3476,7 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
                 return Err("至少填写一个站点".into());
             }
             let now = now_ms();
+            let device = v.data.device_name.clone();
             v.begin("编辑账号");
             let a = account_mut(&mut v.data.accounts, &id).ok_or("未找到要更新的账号")?;
             a.sites = sites.clone();
@@ -3483,15 +3484,31 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             if a.username != input.username {
                 a.username = input.username;
                 a.username_updated_at_ms = now;
+                a.username_updated_device_name = device.clone();
             }
             if a.password != input.password {
                 a.password = input.password;
                 a.password_updated_at_ms = now;
+                a.password_updated_device_name = device.clone();
             }
-            a.totp_secret = input.totp_secret;
-            a.recovery_codes = input.recovery_codes;
-            a.note = input.note;
+            // 各字段只有实际变化时才更新时间和设备，避免旧快照在合并时覆盖新值。
+            if a.totp_secret != input.totp_secret {
+                a.totp_secret = input.totp_secret;
+                a.totp_updated_at_ms = now;
+                a.totp_updated_device_name = device.clone();
+            }
+            if a.recovery_codes != input.recovery_codes {
+                a.recovery_codes = input.recovery_codes;
+                a.recovery_codes_updated_at_ms = now;
+                a.recovery_codes_updated_device_name = device.clone();
+            }
+            if a.note != input.note {
+                a.note = input.note;
+                a.note_updated_at_ms = now;
+                a.note_updated_device_name = device.clone();
+            }
             a.updated_at_ms = now;
+            a.last_operated_device_name = device;
             v.save()?;
             Ok(json!(null))
         }
@@ -5350,6 +5367,93 @@ mod tests {
         assert!(!err.is_empty());
         assert_eq!(vault.data.device_name, before);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn account_edit_preserves_independent_field_updates_during_merge() {
+        let dir = std::env::temp_dir().join(format!("pass-web-field-clock-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        vault.data.device_name = "Device-A".into();
+        let created = do_command(
+            &mut vault,
+            "create_account",
+            json!({"input": {
+                "sites": ["field-clock.invalid"],
+                "username": "before",
+                "password": "synthetic-before",
+                "totpSecret": "JBSWY3DPEHPK3PXP",
+                "recoveryCodes": "synthetic-recovery",
+                "note": "before"
+            }}),
+        )
+        .unwrap();
+        let id = created["recordId"].as_str().unwrap().to_string();
+        let base = &mut vault.data.accounts[0];
+        // 固定旧字段时间，确保测试不依赖运行速度或毫秒级等待。
+        base.updated_at_ms = 100;
+        base.username_updated_at_ms = 100;
+        base.password_updated_at_ms = 100;
+        base.totp_updated_at_ms = 100;
+        base.recovery_codes_updated_at_ms = 100;
+        base.note_updated_at_ms = 100;
+        let baseline = vault.payload();
+
+        do_command(
+            &mut vault,
+            "update_account",
+            json!({"id": id, "input": {
+                "sites": ["field-clock.invalid"],
+                "username": "before",
+                "password": "synthetic-A",
+                "totpSecret": "JBSWY3DPEHPK3PXP",
+                "recoveryCodes": "synthetic-recovery",
+                "note": "before"
+            }}),
+        )
+        .unwrap();
+        let branch_a = vault.payload();
+        let a = &branch_a.accounts[0];
+        assert!(a.password_updated_at_ms > 100);
+        assert_eq!(a.password_updated_device_name, "Device-A");
+        assert_eq!(a.note_updated_at_ms, 100);
+
+        vault.apply_payload(baseline);
+        vault.data.device_name = "Device-B".into();
+        do_command(
+            &mut vault,
+            "update_account",
+            json!({"id": id, "input": {
+                "sites": ["field-clock.invalid"],
+                "username": "after-B",
+                "password": "synthetic-before",
+                "totpSecret": "",
+                "recoveryCodes": "",
+                "note": "note-B"
+            }}),
+        )
+        .unwrap();
+        let branch_b = vault.payload();
+        let b = &branch_b.accounts[0];
+        assert_eq!(b.password_updated_at_ms, 100);
+        assert_eq!(b.username_updated_device_name, "Device-B");
+        assert_eq!(b.last_operated_device_name, "Device-B");
+        assert_eq!(b.note_updated_device_name, "Device-B");
+        assert_eq!(b.totp_updated_device_name, "Device-B");
+        assert_eq!(b.recovery_codes_updated_device_name, "Device-B");
+        assert!(b.note_updated_at_ms > 100);
+        assert!(b.totp_updated_at_ms > 100);
+        assert!(b.recovery_codes_updated_at_ms > 100);
+        let merged = pass_merge::v2::merge_sync_payloads(branch_a.clone(), branch_b.clone());
+        let reversed = pass_merge::v2::merge_sync_payloads(branch_b, branch_a);
+        assert_eq!(merged, reversed);
+        assert_eq!(merged.accounts.len(), 1);
+        let account = &merged.accounts[0];
+        assert_eq!(account.password, "synthetic-A");
+        assert_eq!(account.username, "after-B");
+        assert_eq!(account.note, "note-B");
+        assert!(account.totp_secret.is_empty());
+        assert!(account.recovery_codes.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

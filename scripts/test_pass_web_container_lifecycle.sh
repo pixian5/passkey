@@ -12,6 +12,7 @@ test_port="${PASS_WEB_LIFECYCLE_PORT:-53336}"
 crash_port="$((test_port + 1))"
 crash_container="${project_name}-crash-probe"
 compose=(docker compose -p "$project_name" -f "$compose_file")
+sync_work=""
 
 # 固定回环地址并使用独立镜像，避免影响同一主机上的其他实例。
 export PASS_WEB_IMAGE="$project_name:local"
@@ -28,6 +29,7 @@ cleanup() {
   docker rm -fv "$crash_container" >/dev/null 2>&1 || true
   "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   docker image rm "$PASS_WEB_IMAGE" >/dev/null 2>&1 || true
+  if [[ -n "$sync_work" ]]; then rm -rf -- "$sync_work"; fi
 }
 trap cleanup EXIT
 
@@ -89,5 +91,15 @@ container_after="$("${compose[@]}" ps -q pass-web)"
 [[ -n "$container_before" && -n "$container_after" && "$container_before" != "$container_after" ]]
 wait_healthy_at "$test_port"
 check_browser recreate
+
+if [[ -n "${PASS_WEB_BROWSER_MODULE:-}" ]]; then
+  # 虚拟环境位于项目目录，两个网页端和同步服务仅使用本轮合成数据。
+  python_bin="$repo_root/.venv-pass-web-sync/bin/python"
+  if [[ ! -x "$python_bin" ]]; then
+    python3 -m venv --without-pip "$repo_root/.venv-pass-web-sync"
+  fi
+  sync_work="$(mktemp -d "${TMPDIR:-/tmp}/pass-web-sync.XXXXXX")"
+  "$python_bin" "$repo_root/scripts/test_pass_web_sync_server.py" "$PASS_WEB_IMAGE" "$sync_work"
+fi
 
 echo "PASS_WEB_CONTAINER_LIFECYCLE_OK"

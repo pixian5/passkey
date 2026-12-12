@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/pass-web-container.yml
       - apps/pass-web/**
+      - apps/sync_server_ubuntu/**
       - apps/codex-tauri/**
       - core/pass_core/**
       - scripts/test_pass_web_*
@@ -14,6 +15,7 @@ on:
     paths:
       - .github/workflows/pass-web-container.yml
       - apps/pass-web/**
+      - apps/sync_server_ubuntu/**
       - apps/codex-tauri/**
       - core/pass_core/**
       - scripts/test_pass_web_*
@@ -38,6 +40,11 @@ jobs:
         run: |
           google-chrome --version
           npm install --prefix "$RUNNER_TEMP/pass-web-browser" --ignore-scripts --no-save --no-audit --no-fund playwright-core@1.56.1
+      - uses: dtolnay/rust-toolchain@1.86.0
+      - name: 检查网页后端回归
+        run: |
+          cargo fmt --manifest-path apps/pass-web/Cargo.toml --check
+          cargo test --manifest-path apps/pass-web/Cargo.toml --locked
       - name: 验证容器启动和数据恢复
         run: |
           export PASS_WEB_BROWSER_MODULE="$RUNNER_TEMP/pass-web-browser/node_modules/playwright-core/index.mjs"
