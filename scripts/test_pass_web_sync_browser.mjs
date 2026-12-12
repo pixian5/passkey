@@ -57,7 +57,8 @@ async function clickCommand(page, selector, command) {
 
 async function openSettings(page) {
   if (await page.locator("#settingsModal").isHidden()) {
-    const pending = commandResponse(page, "get_sync_settings");
+    // 打开设置还会继续读取补偿队列并回填设备名，等最后的锁状态读取完成。
+    const pending = commandResponse(page, "get_lock_state");
     await page.locator("#btn-open-settings").click();
     await pending;
   }
@@ -72,10 +73,14 @@ async function closeSettings(page) {
 async function configure(page, name) {
   await openSettings(page);
   await page.locator('[data-settings-tab="general"]').click();
-  const savedDevice = commandResponse(page, "set_device_name");
+  const savedDevice = page.waitForResponse((response) =>
+    response.url().endsWith("/api/invoke/set_device_name") &&
+    response.request().postDataJSON()?.deviceName === name
+  );
   await page.locator("#deviceName").fill(name);
   await page.locator('[data-settings-tab="sync"]').click();
   assert.ok((await savedDevice).ok());
+  assert.equal((await invoke(page, "get_app_state")).deviceName, name);
   await page.locator("#autoSyncInterval").selectOption("0");
   await page.locator("#syncBaseUrl").fill(syncUrl);
   await page.locator("#syncToken").fill(token);
@@ -88,6 +93,7 @@ async function configure(page, name) {
   await page.locator("#syncEnabled").check();
   assert.ok((await savedSettings).ok());
   await closeSettings(page);
+  assert.equal((await invoke(page, "get_app_state")).deviceName, name);
 }
 
 async function saveAccount(page, fields, create = false) {
