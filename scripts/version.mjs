@@ -165,7 +165,7 @@ function updateCargoLock(relativePath, packageName, version) {
   const escapedName = packageName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   replaceExactly(
     relativePath,
-    new RegExp(`(\\[\\[package\\]\\]\\nname = "${escapedName}"\\nversion = ")[^"]+("\\n)`),
+    new RegExp(`(\\[\\[package\\]\\]\\r?\\nname = "${escapedName}"\\r?\\nversion = ")[^"]+("\\r?\\n)`),
     `$1${version}$2`,
     `${packageName} lock version`,
   );
@@ -293,7 +293,7 @@ function collectVersions() {
     entries.push([toml, tomlText.match(/\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1]]);
     const lockText = fs.readFileSync(absolute(lock), "utf8");
     const escapedName = packageName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    entries.push([lock, lockText.match(new RegExp(`\\[\\[package\\]\\]\\nname = "${escapedName}"\\nversion = "([^"]+)"`))?.[1]]);
+    entries.push([lock, lockText.match(new RegExp(`\\[\\[package\\]\\]\\r?\\nname = "${escapedName}"\\r?\\nversion = "([^"]+)"`))?.[1]]);
   }
   for (const [lock, packageNames] of cargoLockPackageTargets) {
     const lockText = fs.readFileSync(absolute(lock), "utf8");
@@ -301,7 +301,7 @@ function collectVersions() {
       const escapedName = packageName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       entries.push([
         `${lock}:${packageName}`,
-        lockText.match(new RegExp(`\\[\\[package\\]\\]\\nname = "${escapedName}"\\nversion = "([^"]+)"`))?.[1],
+        lockText.match(new RegExp(`\\[\\[package\\]\\]\\r?\\nname = "${escapedName}"\\r?\\nversion = "([^"]+)"`))?.[1],
       ]);
     }
   }

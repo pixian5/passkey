@@ -55,11 +55,12 @@ fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("持久化本地临时文件失败: {e}"))?;
     drop(file);
     set_private_permissions(&temp, false);
-    fs::rename(&temp, path).map_err(|e| format!("更新本地文件失败: {e}"))?;
+    if let Err(error) = crate::durable_fs::replace_file(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("更新本地文件失败: {error}"));
+    }
     set_private_permissions(path, false);
-    fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|e| format!("持久化本地目录失败: {e}"))?;
+    crate::durable_fs::sync_directory(parent).map_err(|e| format!("持久化本地目录失败: {e}"))?;
     Ok(())
 }
 
@@ -172,5 +173,20 @@ mod tests {
         );
         assert!(decrypt_text(&root, "other.context", &stored).is_err());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn encrypted_file_can_be_saved_and_replaced() {
+        let root = std::env::temp_dir().join(format!("pass-tauri-vault-write-{}", Uuid::new_v4()));
+        let path = root.join("settings.enc");
+        for value in ["first secret", "updated secret"] {
+            write_text(&root, &path, "test.file", value).unwrap();
+            assert_eq!(
+                read_text(&root, &path, "test.file").unwrap().as_deref(),
+                Some(value)
+            );
+            assert!(!fs::read_to_string(&path).unwrap().contains(value));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

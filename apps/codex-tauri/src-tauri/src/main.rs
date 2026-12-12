@@ -1,4 +1,5 @@
 mod app_lock;
+mod durable_fs;
 mod exchange;
 mod local_snapshots;
 mod local_vault;
@@ -3119,6 +3120,8 @@ fn save_payload_atomic(conn: &mut Connection, payload: &SyncPayload) -> Result<(
             updated_device_name: payload.folder_order_updated_device_name.clone(),
         },
     )?;
+    let revision = read_business_revision(&tx)?;
+    write_business_revision(&tx, revision + 1)?;
     tx.commit()
         .map_err(|e| format!("提交数据写入事务失败: {e}"))
 }
@@ -3160,6 +3163,8 @@ fn save_payload_if_unchanged(
             updated_device_name: payload.folder_order_updated_device_name.clone(),
         },
     )?;
+    let revision = read_business_revision(&tx)?;
+    write_business_revision(&tx, revision + 1)?;
     tx.commit()
         .map_err(|e| format!("提交同步 CAS 事务失败: {e}"))
 }
@@ -4656,6 +4661,26 @@ mod tests {
         assert_eq!(redo[0].id, "undo-entry");
         assert_eq!(redo[0].payload, current);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn payload_replacement_and_sync_advance_revision_and_reject_stale_state() {
+        let dir = std::env::temp_dir().join(format!("pass-payload-revision-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut conn = journal_test_connection(&dir);
+        let payload = SyncPayload::default();
+        save_payload_atomic(&mut conn, &payload).unwrap();
+        assert_eq!(read_business_revision(&conn).unwrap(), 1);
+
+        let expected = local_payload_from_conn_at(&conn, "test", 42).unwrap();
+        let mut next = expected.clone();
+        next.all_regular_order_updated_at_ms = 99;
+        save_payload_if_unchanged(&mut conn, "test", &expected, &next, 42).unwrap();
+        assert_eq!(read_business_revision(&conn).unwrap(), 2);
+        assert!(save_payload_if_unchanged(&mut conn, "test", &expected, &payload, 42).is_err());
+        assert_eq!(read_business_revision(&conn).unwrap(), 2);
+        drop(conn);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

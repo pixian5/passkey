@@ -44,6 +44,10 @@ bash scripts/test_all.sh --android
 
 `scripts/core_gate.sh` 与 `scripts/check_domain_ffi.sh` 都尊重 `CARGO_TARGET_DIR`。macOS FFI 打包脚本也从该目录读取 dylib；对拍脚本会优先寻找该目录下的 `pass-merge-cli`。因此门禁不会因旧构建脚本不可执行而误报代码失败。
 
+Tauri CI 在 Ubuntu 和 Windows 上运行实际 Rust 测试，并构建合并 CLI 后执行 JS/Rust 对拍；Windows CLI 使用 `.exe` 后缀。仅检查 POSIX shell 语法的用例保留在 Unix 上执行。
+
+Node 基线包含 `frontend_dist.test.mjs`：在临时目录执行干净的 `prepare:dist`，链接生成的整个 ESM 依赖图，检查缺失模块和无效导出；不依赖已有 `dist` 或页面健康接口。该测试还加入新的嵌套模块，防止手工复制清单再次遗漏依赖。版本工具测试同时验证 LF、CRLF 的 `check`、`bump` 和换行保留。
+
 ## 3. Python SQLite 资源约定
 
 Python `sqlite3.Connection` 的上下文管理器只提交或回滚事务，不负责关闭连接。只读审计必须使用 `try/finally: connection.close()`，测试夹具也必须显式关闭；资源警告属于测试失败，不得忽略。

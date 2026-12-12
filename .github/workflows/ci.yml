@@ -80,7 +80,11 @@ jobs:
       - run: ./gradlew testDebugUnitTest assembleDebug
 
   desktop-tauri:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: apps/codex-tauri/src-tauri
@@ -93,12 +97,17 @@ jobs:
           cache: npm
           cache-dependency-path: apps/codex-tauri/package-lock.json
       - name: Install webkit/gtk deps
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - run: npm --prefix .. ci
       - run: npm --prefix .. run prepare:dist
-      - run: cargo test
+      - run: node --test ../../extension_shared/tests/frontend_dist.test.mjs
+      - run: node ../../../scripts/version.mjs check
+      - run: cargo test --locked
+      - run: cargo build --manifest-path ../../../core/pass_core/Cargo.toml -p pass-merge --bin pass-merge-cli --locked
+      - run: node ../../../core/pass_core/js/check_merge_parity.mjs
 
   pass-web:
     runs-on: ubuntu-latest

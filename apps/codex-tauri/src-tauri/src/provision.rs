@@ -231,9 +231,7 @@ pub fn trust_ssh_host_key(
     file.write_all(format!("{}\n", key_lines.join("\n")).as_bytes())
         .and_then(|_| file.sync_all())
         .map_err(|e| format!("保存 SSH 主机公钥失败: {e}"))?;
-    fs::File::open(data_dir)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|e| format!("持久化 SSH 主机公钥失败: {e}"))
+    crate::durable_fs::sync_directory(data_dir).map_err(|e| format!("持久化 SSH 主机公钥失败: {e}"))
 }
 
 pub fn load_ssh_credential(data_dir: &Path, host: &str) -> Option<SshCredential> {
@@ -1442,6 +1440,7 @@ pub fn host_from_server_url(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::process::Command;
 
     use super::{
@@ -1535,6 +1534,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn generated_port_preflight_is_valid_posix_shell() {
         for allow_existing in [true, false] {
             let command = port_preflight_command(53334, allow_existing);

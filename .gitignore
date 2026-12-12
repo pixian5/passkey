@@ -25,6 +25,7 @@ apps/android_credential_provider/app/build/
 # Language dependencies and local environments
 node_modules/
 .venv/
+.venv-*/
 venv/
 .swiftpm/
 .npm/

@@ -19,11 +19,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use tauri::{AppHandle, Manager};
 
+#[cfg(target_os = "macos")]
 use crate::local_vault;
 
 const LOCK_FILE: &str = "app_lock.json";
 const SECRETS_FILE: &str = "sync_secrets.enc";
 const BIOMETRIC_SESSION_FILE: &str = "biometric_session.enc";
+#[cfg(target_os = "macos")]
 const BIOMETRIC_SESSION_SCOPE: &str = "pass.tauri.biometric_session.v1";
 const PBKDF2_ITERS: u32 = 310_000;
 const SALT_LEN: usize = 16;
@@ -171,14 +173,12 @@ fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
     }
-    if let Err(error) = std::fs::rename(&temp, path) {
+    if let Err(error) = crate::durable_fs::replace_file(&temp, path) {
         let _ = std::fs::remove_file(&temp);
         return Err(error.to_string());
     }
     if let Some(parent) = path.parent() {
-        std::fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|e| e.to_string())?;
+        crate::durable_fs::sync_directory(parent).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -813,6 +813,17 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pass-tauri-app-lock-{name}-{}", now_ms()));
         std::fs::create_dir_all(&path).expect("create temporary lock directory");
         path
+    }
+
+    #[test]
+    fn private_lock_file_can_be_saved_and_replaced() {
+        let dir = test_dir("replace");
+        let path = lock_path(&dir);
+        for value in [b"first".as_slice(), b"replacement".as_slice()] {
+            write_private_file_atomic(&path, value).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), value);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

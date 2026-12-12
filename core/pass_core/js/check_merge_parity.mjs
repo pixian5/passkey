@@ -33,8 +33,8 @@ const cargoTargetDir = process.env.CARGO_TARGET_DIR
   ? path.resolve(process.env.CARGO_TARGET_DIR)
   : path.join(repoRoot, "core/pass_core/target");
 const cliCandidates = [
-  path.join(cargoTargetDir, "debug/pass-merge-cli"),
-  path.join(cargoTargetDir, "release/pass-merge-cli"),
+  path.join(cargoTargetDir, "debug", `pass-merge-cli${process.platform === "win32" ? ".exe" : ""}`),
+  path.join(cargoTargetDir, "release", `pass-merge-cli${process.platform === "win32" ? ".exe" : ""}`),
 ];
 
 function findCli() {

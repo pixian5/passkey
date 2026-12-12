@@ -82,7 +82,7 @@ macOS 开发包在 `tauri.conf.json` 中使用临时签名身份 `-`，使 `Info
 ## 本地写入与历史（1.1.1）
 
 - 账号、文件夹、全部账号顺序同事务写入；同步整体写回使用 `save_payload_atomic`。
-- 加密 vault / 操作历史 / app lock 文件：临时文件 + `fsync` + rename + 目录 `fsync`。
+- 加密 vault / 操作历史 / app lock 文件：临时文件先 `fsync`；Unix rename 后刷新目录，Windows 使用 write-through 替换，避免已保存后目录刷新报错。
 - 撤销使用 `latest_distinct_undo`，忽略与当前状态相同的 no-op 历史。
 - 主密码不 `trim`。
 - SSH 部署远端路径 shell quote；部署后 `/healthz` 使用正常 TLS 校验。

@@ -16,6 +16,8 @@
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 
+#[path = "../src/durable_fs.rs"]
+mod durable_fs;
 #[path = "../src/local_vault.rs"]
 mod local_vault;
 #[path = "../src/sync/mod.rs"]

@@ -120,8 +120,7 @@ pub fn clear(data_dir: &Path) -> Result<(), String> {
         Err(error) => return Err(format!("清理待完成写入日志失败: {error}")),
     }
     if let Some(parent) = file.parent() {
-        fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
+        crate::durable_fs::sync_directory(parent)
             .map_err(|error| format!("持久化待完成写入日志清理失败: {error}"))?;
     }
     Ok(())

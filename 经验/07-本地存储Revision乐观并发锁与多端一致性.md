@@ -2,6 +2,8 @@
 
 归纳三端（Chrome/Firefox/Safari 浏览器扩展、Tauri 桌面端、Pass Web Docker 容器）在本地数据存储与并发写操作时的版本自增、乐观比较交换（CAS, Compare-And-Swap）及并发冲突防护经验。
 
+> 2026-12-12 复核：下文是守卫接口与目标契约，不能据此宣称所有 RPC 已透传期望版本。Tauri 同步仍在事务内比较完整 payload，Web 网络提交仍比较 worker 创建时的完整数据；普通写命令未统一要求调用方携带 `expectedRevision`。本轮补齐 Tauri 同步、导入和撤销/恢复整体写入的业务版本递增；跨进程与多管理页的完整 revision 契约仍需专项推进。
+
 ---
 
 ## 1. 本地并发写冲突与静默覆盖

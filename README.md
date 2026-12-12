@@ -6,19 +6,20 @@
 
 ## 当前开发进度
 
-版本 `2.2.3`。本轮完成**Web 表现层模块化解耦（保密库导入导出与同步包纯函数算法抽离）**：
-1. **保密库导入导出与同步包解耦（[`vault_import_export.js`](apps/codex-tauri/src/vault_import_export.js)）**：新增 `buildLocalSyncPayload` 本地同步载荷归一化构造、`extractPayload` 安全解包校验、`validateSyncBundlePayload` 结构完整性校验、`formatExportBrowserFileName` 规范文件名生成、`formatImportExportError` 阶段友好报错。
-2. **多端同步与单测闭环**：在 `prepare-dist.mjs` 与 `sync-web-ui.mjs` 注册新模块，扩展层纯原生单测扩增至 333 项全绿通过；版本统一升级至 `2.2.3`（72 处版本一致）。
+版本 `2.2.4`。本轮修复**跨平台构建与本地持久化**：
+1. **管理页构建完整性**：`prepare:dist` 复制完整 `src`，修复遗漏 `app_version.js` 导致桌面/Web 页面无法启动；新增干净构建的 ESM 依赖图链接回归。
+2. **Windows 保存兼容**：加密 vault、应用锁、恢复日志与 SSH 主机公钥保存通过统一文件系统边界适配；Unix 保留目录 `fsync`，Windows 替换使用 write-through，避免已经落盘却返回失败。
+3. **版本与验证**：Cargo.lock 读取和升版兼容 LF/CRLF；修复 Windows 合并 CLI 后缀识别，桌面 CI 扩展到 Ubuntu/Windows；补齐 Tauri 整体 payload 写入的业务版本递增。
 
 此前里程碑回顾：**2.2.2 Web 表现层去重、删除影响计算与补偿队列调度解耦**（剥离 `dedup.js` 与 `sync_outbox_scheduler.js`，Node 单测 327 用例）；**2.1.1 Web 表现层实体排序与列表位移解耦**（扩充 `vault_filters.js`，Node 单测 254 用例）；**2.1.0 Web 表现层同步预览与差异裁决比对解耦**（剥离 `sync_preview.js`，Node 单测 249 用例）；**2.0.9 本地存储 Revision 乐观并发锁与三端 CAS 契约对齐**（Tauri SQLite、Pass Web 与扩展统一 `businessRevision` 递增与 `LOCAL_CHANGED` 守卫）；**2.0.8 Web 表现层模态弹窗与异步确认框解耦**（剥离 `dialog.js` 与 `ModalEscapeHandler`，Node 单测 240 用例）；**2.0.7 Web 表现层响应式 Store 与选择模型拆分**（剥离 `store.js` 与 `SelectionModel`，Node 单测 234 用例）；**2.0.6 Web 表现层工具集与过滤逻辑拆分**（剥离 `ui_utils.js` 与 `vault_filters.js`，Node 单测 228 用例）；**2.0.5 Web 表现层算法解耦**（剥离 `totp.js`，RFC 6238 与 Protobuf 单测闭环）；**2.0.4 Web 界面通信切面解耦与深色模式**（新建 `adapter.js` 抽象 PassClientAdapter，72 命令契约 100% 保持；引入深浅自适应变量）；**2.0.3 双端并发 CAS 混沌测试与 WebDAV ETag 防御**；**2.0.2 / 2.0.1 零警告与门禁加固**；**2.0.0 核心库 Clippy 零警告**。
 
-详细进度：[`docs/20261115-1245-当前开发进度-Gemini.md`](docs/20261115-1245-当前开发进度-Gemini.md)
+已在腾讯云 Ubuntu 通过网页后端 25 项、同步服务 45 项、运维脚本 29 项。[详细开发进度](docs/20261212-1915-当前开发进度-GPT-6.md)
 
 ## 下一步待实现
 
 推进 Web 表现层模块化收尾（高级数据转换与去重视图解耦）、推进 WASM 合并引擎落地以废除双轨实现（Phase 4，待用户授权安装目标）、Android 凭据管理提供者健全（Phase 6）、Safari 扩展原团队证书签名与独立发布。现有“密钥留空即明文、不额外确认”策略保持不变。
 
-详细计划：[`docs/20261115-1245-下一步待实现-Gemini.md`](docs/20261115-1245-下一步待实现-Gemini.md)
+验证 Pass Web 容器生命周期，并确认是否恢复自动测试。[详细计划](docs/20261212-1915-下一步待实现-GPT-6.md)
 
 ## 当前入口
 
@@ -99,7 +100,7 @@ CARGO_TARGET_DIR="$TASK_CARGO_TARGET_DIR" cargo build -p pass-merge --bin pass-m
 CARGO_TARGET_DIR="$TASK_CARGO_TARGET_DIR" node js/check_merge_parity.mjs
 ```
 
-本机是 macOS；Ubuntu 服务部署、systemd、Docker 运行时和 Android SDK/JDK 验证不要与本机安装方式混用。Python 优先项目内 `.venv`。
+按实际宿主选择工具链；Ubuntu 部署、systemd 与 POSIX 权限测试需要对应环境，不能把 Windows 的路径或权限语义当成 Unix。Python 优先项目内 `.venv`。
 
 ## 文档地图
 

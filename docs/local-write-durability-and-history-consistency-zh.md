@@ -56,9 +56,11 @@
 
 1. 写临时文件
 2. `fsync` 临时文件
-3. `rename` 到目标
-4. `fsync` 父目录
-5. 权限保持 `0600` / 目录 `0700`
+3. Unix 使用 `rename`，Windows 使用 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 替换目标
+4. Unix 执行父目录 `fsync`；Windows 不把目录当普通文件打开刷新，避免文件已提交却返回“拒绝访问”
+5. Unix 权限保持 `0600` / 目录 `0700`；Windows 沿用数据目录的系统 ACL，不以 POSIX mode 位表示权限
+
+Tauri 的加密文件、应用锁、待完成日志清理与 SSH 主机公钥保存共用 `durable_fs` 平台边界。Windows 日志清理使用原生 unlink，重启恢复仍须保持幂等；不将其描述为 Unix 目录 `fsync` 的等价保证。
 
 ### 2.5 主密码语义
 
