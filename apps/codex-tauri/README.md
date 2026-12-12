@@ -3,7 +3,7 @@
 Pass 的 **Win / macOS / Linux** 统一桌面壳（Tauri 2）。  
 macOS **系统级**能力（AutoFill、Credential Exchange）仍在 `apps/app_macos`（SwiftUI）；本壳用于跨桌面与 **自建同步互通**，设置面板与快捷键对齐 PassMac 主力功能。
 
-“统一桌面壳”不表示与 Docker Web/Chrome 的平台能力完全相同。Tauri 独有 SSH 创建服务和原生文件选择器，Touch ID 仅 macOS 可用；多个应用进程同时写同一数据目录尚无文件级 revision/CAS 保证。
+Tauri（桌面框架）提供 SSH（安全远程连接）创建服务和原生文件选择器，Touch ID（指纹识别）仅 macOS 可用。同一数据目录由内核排他锁限制一个写实例，账号表单保存检查打开时的业务版本。
 
 旧 Tauri/Flutter 实验壳已移除；跨平台桌面功能只在本目录继续开发。
 
@@ -67,9 +67,17 @@ macOS 开发包在 `tauri.conf.json` 中使用临时签名身份 `-`，使 `Info
 ## 数据
 
 - SQLite：`<app_local_data_dir>/pass-tauri.db`（`accounts.v2` 等）
-- 本地 vault 密钥：`<app_local_data_dir>/pass-local-vault-key-v1`（0600）
+- 未启用主密码时，本地数据密钥保存在 `pass-local-vault-key-v1`；启用后改为 `app_lock.json` 中的主密码包装并删除裸密钥。锁定清除内存会话密钥。
 - 同步设置、界面偏好、SSH 凭据和本地安全快照：均用本地 AES-256-GCM vault 加密并限制为当前用户可读；旧明文数据首次读取后自动迁移
 - 本地安全快照：同步、同步包/浏览器 CSV 导入、服务器恢复及账号/文件夹修改前自动保留，最多 20 个
+
+启用主密码或旧格式成功解锁升级前，`protected-backups` 保存主密码加密的恢复备份。备份清单认证文件名和密文，恢复先写同级临时目录，全部成功后原子发布到全新目标。命令行主密码从标准输入读取，保留首尾空格：
+
+```text
+PassDesktop.exe --restore-protection-backup 备份.json 全新目标目录
+```
+
+Windows（视窗系统）便携目录构建：仓库根目录运行 `./scripts/build-desktop-windows.ps1`。默认输出到本地应用目录 `PassDesktop-dev/版本`，自动附带 WebView2（网页视图）加载库，并运行实际程序恢复测试。可用 `-Profile debug` 构建调试版；数据隔离环境变量为 `PASS_DESKTOP_DATA_DIR`。
 
 ## 仍属 macOS 专属（未迁入 Tauri）
 

@@ -1,6 +1,6 @@
 # pass_core
 
-Shared Rust core for the cross-platform password manager. Current production authority is `pass_merge::v2`; browser JS remains a parity-tested implementation until a future WASM/runtime unification.
+跨平台密码管理器共享 Rust（编程语言）核心。生产合并权威为 `pass_merge::v2`；浏览器扩展使用该核心编译的 WebAssembly（网页汇编），JavaScript（脚本语言）实现保留为参考对拍。
 
 ## Crates
 
@@ -12,6 +12,7 @@ Shared Rust core for the cross-platform password manager. Current production aut
 | `pass-transport` | Sync protocol data contracts |
 | `pass-csvio` | CSV normalization helpers |
 | `pass-core-ffi` | C ABI for host apps (includes merge entry points) |
+| `pass-merge-wasm` | 浏览器生产合并、安全检查与关系协调，使用受限缓冲区句柄接口 |
 
 ## Production merge authority (`pass_merge::v2`)
 
@@ -23,8 +24,10 @@ crates/merge/src/v2/
 
 This is the **shared-core source of truth** for merge semantics. macOS now
 prefers the C ABI (`pass_core_merge_sync_payloads_json`) at runtime and keeps
-Swift merge only as fallback. Browser JS (`js/sync_merge_core.js`) still ships a
-parallel implementation and must stay aligned via parity tests until WASM.
+Swift merge only as fallback. Browser production code loads `pass-merge-wasm`.
+`js/sync_merge_core.js` remains a reference implementation for deterministic parity checks.
+
+运行 `node scripts/build-merge-wasm.mjs`（仓库根目录）重建正式扩展资源。单缓冲区上限 32 MiB，总上限 64 MiB，最多 16 个句柄；失败会报错，释放时清理缓冲区。详见[实施记录](../../docs/20261213-0300-WebAssembly合并统一与跨实现验收-GPT-6.md)。
 
 ### Public API (Rust)
 
@@ -84,7 +87,8 @@ Prefer a temporary `CARGO_TARGET_DIR` for verification so stale or damaged local
 
 ## Shared JS modules
 
-- `js/sync_merge_core.js` — extension-side merge kernel (must stay aligned with `pass_merge::v2`)
+- `js/wasm_merge_engine.js` — 浏览器生产入口，加载本地 WebAssembly（网页汇编）并管理句柄
+- `js/sync_merge_core.js` — JavaScript（脚本语言）参考合并实现，与 `pass_merge::v2` 对拍
 - `js/sync_policy.js` — policy constants shared with Swift `PassSyncPolicy`
 - `js/check_merge_parity.mjs` — CLI parity harness
 - `js/credential_exchange_cxf.js` — Credential Exchange helpers

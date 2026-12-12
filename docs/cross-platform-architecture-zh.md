@@ -21,7 +21,8 @@ flowchart LR
   W["Docker Web Adapter\n/api/invoke/:command"]
   E["Chrome Adapter\nextension-bridge.js"]
   R["Rust Core\npass_merge / pass_csvio"]
-  J["JS 对拍 Core\nsync_merge_core"]
+  J["Rust WebAssembly\npass-merge-wasm"]
+  Ref["JS 参考实现\nsync_merge_core"]
   S["同步服务器\nETag / versions / audit"]
 
   UI --> T
@@ -33,7 +34,8 @@ flowchart LR
   T --> S
   W --> S
   E --> S
-  J -.黄金向量对拍.-> R
+  R -.编译.-> J
+  Ref -.黄金向量对拍.-> R
 ```
 
 ## 3. 仓库结构
@@ -87,7 +89,7 @@ pass/
 | Touch ID | macOS | 否 | 否 |
 | 页面填充/WebAuthn | 否 | 否 | 是 |
 
-补充边界：Docker Web 当前是单用户、单进程 vault；Chrome 锁状态由后台 Service Worker 的 `chrome.storage.session` 记录唯一裁决，popup 与管理页只订阅通知并在锁定时清除内存和数据密钥；Tauri/Web 未提供多个进程同时写同一数据目录的 CAS。Docker Web 监听非回环地址时必须配置 `PASS_WEB_AUTH_TOKEN`，只有 Docker 端口严格映射到宿主机回环地址时才可显式设 `PASS_WEB_TRUSTED_LOOPBACK_PROXY=1` 使用空 Token。以上不能由“统一管理 UI”推导为已经解决。
+补充边界：Docker Web 当前是单用户保险库；Tauri/Web 用数据目录内核排他锁保持单写实例，账号编辑使用业务版本冲突检查。Chrome 锁状态由后台 Service Worker（后台工作进程）的 `chrome.storage.session` 记录裁决，页面收到锁定后清除内存和数据密钥；管理页通过同源锁串行保存。Docker Web 监听非回环地址时必须配置 `PASS_WEB_AUTH_TOKEN`，只有宿主机回环映射可显式启用可信代理模式。
 
 ## 7. 版本与验证
 
@@ -105,6 +107,6 @@ python -m unittest discover -s scripts/tests -p 'test_*.py'
 ## 8. 后续方向
 
 1. 扩大命令返回 schema 契约测试，减少适配层返回形状差异。
-2. 将更多 JS 合并辅助逻辑继续下沉或与 Rust 使用黄金向量对拍。
-3. 完成 Android Provider 的真实 vault 解锁和凭据回填；再启动 iOS 原生 Provider。
+2. 生产合并已接入 Rust WebAssembly（网页汇编），继续维护内存限制与原生对拍。
+3. Android 密码闭环已编译和单测通过，先验收手机系统交互，再规划通行密钥与 iOS（苹果移动系统）提供者。
 4. 完善多用户 Web 隔离、WebAuthn 登录、发布签名和多架构镜像。

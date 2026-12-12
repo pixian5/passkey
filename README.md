@@ -1,12 +1,12 @@
 # pass
 
-跨平台密码管理器 Monorepo。当前主管理面是 **Tauri 桌面**、**Docker Web** 和 **Chrome Web 扩展**：三端复用同一管理 UI 源码和 V2 同步契约，但存储、锁、系统能力和少数返回结构仍按平台适配。Rust `pass_core` 是合并权威；Chrome 的 JS 合并实现必须通过黄金向量与 Rust 对拍。
+跨平台密码管理器 Monorepo（单仓库多模块）。当前主管理面是 **Tauri 桌面**、**Docker Web** 和 **Chrome Web 扩展**：三端复用同一管理 UI（用户界面）和 V2 同步契约，存储及系统能力按平台适配。Rust `pass_core` 是合并权威；扩展生产环境使用同一核心编译出的 WebAssembly（网页汇编），JavaScript（脚本语言）参考实现继续参与对拍。
 
 > 当前事实入口：[`docs/current-app-extension-implementation-reference-zh.md`](docs/current-app-extension-implementation-reference-zh.md)。逐项文档索引见 [`文档索引.md`](文档索引.md)，分类阅读导航见 [`docs/README.md`](docs/README.md)。
 
 ## 当前开发进度
 
-版本 `2.2.7`。修复网页端编辑账号后部分字段未更新修改时间和设备的问题，网页后端 26 项测试及双端并发同步、预览和快照恢复验收通过。
+版本 `2.2.7`。已完成桌面主密码整库密钥包装、旧表单保存冲突保护、同目录单实例、加密备份恢复、扩展与网页真实故障回归、WebAssembly（网页汇编）统一合并及 Android（安卓）密码提供者最小闭环。完整持续集成已恢复并通过，腾讯云隔离开发实例已启用检查通过后的自动部署及失败回滚。
 
 此前 `2.2.4` 修复了跨平台构建与本地持久化。
 1. **管理页构建完整性**：`prepare:dist` 复制完整 `src`，修复遗漏 `app_version.js` 导致桌面/Web 页面无法启动；新增干净构建的 ESM 依赖图链接回归。
@@ -15,19 +15,19 @@
 
 此前里程碑回顾：**2.2.2 Web 表现层去重、删除影响计算与补偿队列调度解耦**（剥离 `dedup.js` 与 `sync_outbox_scheduler.js`，Node 单测 327 用例）；**2.1.1 Web 表现层实体排序与列表位移解耦**（扩充 `vault_filters.js`，Node 单测 254 用例）；**2.1.0 Web 表现层同步预览与差异裁决比对解耦**（剥离 `sync_preview.js`，Node 单测 249 用例）；**2.0.9 本地存储 Revision 乐观并发锁与三端 CAS 契约对齐**（Tauri SQLite、Pass Web 与扩展统一 `businessRevision` 递增与 `LOCAL_CHANGED` 守卫）；**2.0.8 Web 表现层模态弹窗与异步确认框解耦**（剥离 `dialog.js` 与 `ModalEscapeHandler`，Node 单测 240 用例）；**2.0.7 Web 表现层响应式 Store 与选择模型拆分**（剥离 `store.js` 与 `SelectionModel`，Node 单测 234 用例）；**2.0.6 Web 表现层工具集与过滤逻辑拆分**（剥离 `ui_utils.js` 与 `vault_filters.js`，Node 单测 228 用例）；**2.0.5 Web 表现层算法解耦**（剥离 `totp.js`，RFC 6238 与 Protobuf 单测闭环）；**2.0.4 Web 界面通信切面解耦与深色模式**（新建 `adapter.js` 抽象 PassClientAdapter，72 命令契约 100% 保持；引入深浅自适应变量）；**2.0.3 双端并发 CAS 混沌测试与 WebDAV ETag 防御**；**2.0.2 / 2.0.1 零警告与门禁加固**；**2.0.0 核心库 Clippy 零警告**。
 
-本轮接入旧页面保存冲突保护和桌面主密码整库密钥包装，恢复完整自动检查。[详细开发进度](docs/20261213-0110-当前开发进度-GPT-6.md)
+万条合成账号的核心合并从约 3401 毫秒降到 110 毫秒；Windows 实际程序恢复入口、腾讯云密文交换与失败发布回滚均有实测。[详细开发进度](docs/20261213-0410-当前开发进度-GPT-6.md)
 
 ## 下一步待实现
 
-优先恢复完整自动检查、补普通保存的版本冲突防护，并确定桌面整库密钥保护目标。随后验收 Chrome 扩展与网页端同步、实体设备和备份恢复，再推进 WebAssembly 合并统一与移动端能力。
+当前环境内的核心开发与自动化验收已完成。后续主要是 macOS 生物识别与 Safari（浏览器）签名安装、Android 系统凭据交互的设备验收，以及有正式域名后的公网 HTTPS（加密传输协议）部署。大库历史文件写入仍有整库序列化成本，后续以实测数据决定是否拆分。
 
-具体依据和测试标准见[整体分析](docs/20261212-2356-项目整体分析与开发测试优先级-GPT-6.md)与[下一步计划](docs/20261213-0110-下一步待实现-GPT-6.md)。
+完成项、证据和设备边界见[本轮验收](docs/20261213-0410-故障恢复性能与开发部署验收-GPT-6.md)与[下一步计划](docs/20261213-0410-下一步待实现-GPT-6.md)。
 
 ## 当前入口
 
 | 入口 | 路径 | 当前角色 | 主要限制 |
 | --- | --- | --- | --- |
-| Tauri 桌面 | [`apps/codex-tauri`](apps/codex-tauri/README.md) | Windows / macOS / Linux 统一桌面壳，主力管理 UI | Touch ID 仅 macOS；多进程同数据目录写入无文件级 revision/CAS |
+| Tauri 桌面 | [`apps/codex-tauri`](apps/codex-tauri/README.md) | Windows / macOS / Linux 统一桌面壳，主力管理 UI | Touch ID（指纹识别）仅 macOS；同一目录限制一个写实例 |
 | Docker Web | [`apps/pass-web`](apps/pass-web/README.md) | 无 GUI / Ubuntu / Docker 浏览器管理面 | 单用户 vault；同一数据目录只允许一个写实例 |
 | Chrome Web 扩展 | [`apps/extension_chrome_web`](apps/extension_chrome_web/README.md) | 正式 Chrome MV3 扩展，含管理页、自动填充、WebAuthn 和后台同步 | 不提供系统指纹解锁；SSH 创建服务只保存草稿 |
 | 扩展共享层 | [`apps/extension_shared`](apps/extension_shared/README.md) | popup、content script、background、WebAuthn、Firefox/Safari 共享源码 | 改源码后必须重新构建并刷新平台壳层 |
@@ -35,13 +35,13 @@
 | 自建同步服务 | [`apps/sync_server_ubuntu`](apps/sync_server_ubuntu/README.md) | Ubuntu Python 同步服务，提供 V2 state/version/audit/restore API | 服务端只存快照和版本，不做业务合并 |
 | macOS 平台模块 | [`apps/app_macos`](apps/app_macos/README.md) | AutoFill、Credential Exchange、旧 SwiftUI 与迁移参考 | 不再作为跨桌面主端 |
 | Firefox / Safari 壳 | [`apps/extension_firefox`](apps/extension_firefox/README.md)、[`apps/extension_safari`](apps/extension_safari/README.md) | 基于共享扩展代码的浏览器壳层 | 未纳入三端命令矩阵，不能宣称与 Chrome 管理能力等价 |
-| Android Provider | [`apps/android_credential_provider`](apps/android_credential_provider/README.md) | Android 14+ Credential Manager Provider 骨架 | 真实 vault 解锁、密码结果和 Passkey 结果未完成 |
+| Android Provider（凭据提供者） | [`apps/android_credential_provider`](apps/android_credential_provider/README.md) | Android 14+ 主密码保险库、V2 包导入与系统密码结果 | 手机交互未实测；通行密钥、域关联与自动同步待后续范围 |
 
 ## 目录结构
 
 ```text
 pass/
-├── core/pass_core/                # Rust workspace：domain / merge / csvio / transport / storage / ffi
+├── core/pass_core/                # Rust workspace：domain / merge / csvio / transport / storage / ffi / wasm
 ├── apps/codex-tauri/              # Tauri 2 桌面主端
 ├── apps/pass-web/                 # Docker / Ubuntu Web 端
 ├── apps/extension_chrome_web/     # 正式 Chrome 扩展壳层与生成产物
@@ -61,7 +61,7 @@ pass/
 仓库根目录 [`VERSION`](VERSION) 是唯一版本来源。每轮完成修改后执行：
 
 ```bash
-python3 ~/.codex/skills/pixian-dev-workflow/scripts/bump_version.py --root .
+node scripts/version.mjs bump
 node scripts/version.mjs check
 ```
 

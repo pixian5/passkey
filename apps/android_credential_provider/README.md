@@ -1,138 +1,29 @@
-# Android Credential Provider
+# Android（安卓）密码凭据提供者
 
-This development module registers an incomplete password-only Android Credential
-Manager provider scaffold on Android 14+ (`minSdk = 34`). It must not be shipped
-as a production provider until the unlock and credential-result paths below are complete.
+面向 Android 14+ 的开发模块，已接入主密码加密保险库、V2 同步包导入、Credential Manager（凭据管理器）的密码创建和获取结果。当前仍是开发测试版，编译与单测通过，手机系统交互未实测。
 
-Current project status is tracked in [`../../docs/current-app-extension-implementation-reference-zh.md`](../../docs/current-app-extension-implementation-reference-zh.md). This module is not an Android management app yet.
+## 已实现与数据保护
 
-## Implemented
+- 使用 PBKDF2-SHA256（密码派生算法，31 万次）及 AES-256-GCM（认证加密）保护账号载荷，主密码保留首尾空格。
+- 密文和查询索引在同一 AtomicFile（原子文件）中提交。用户名、站点与账号标识是锁定前可读元数据；索引在解锁时验证认证标签，密码不会进入查询索引。
+- 私有结果页面从系统请求读取真实密码选项，核对允许的用户名；解锁并由用户确认后返回密码。
+- 系统保存请求经确认后写入加密保险库，再返回创建结果。
+- 导入支持 `pass.sync.bundle.v2` 明文包及 `pass.sync.encrypted.v1` 信封。已有库先核对主密码，替换前保留上一份密文备份。
+- 页面启用防截屏标志，后台线程执行派生和加解密，处理期间禁用重复提交。
 
-- `PassCredentialProviderService` — Credential Manager query hooks
-  (`onBeginGetCredentialRequest`, `onBeginCreateCredentialRequest`,
-  `onClearCredentialStateRequest`).
-- Manifest registration with `android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE`.
-- `res/xml/provider.xml` advertises only password credentials. Passkey capability
-  is intentionally absent until create/get results are implemented.
-- Demo vault loader (`filesDir/pass_demo_vault.json`), seeded from
-  `assets/pass_demo_vault.json` on first read.
-- **Selectable accounts (query phase):** when the demo vault has non-deleted
-  accounts and the request includes a password option,
-  `beginGetCredential` returns a `PasswordCredentialEntry` list. Each entry
-  carries a `PendingIntent` to `PassCredentialSettingsActivity` with
-  `accountId` / `username` / `sites` extras only — **no password**.
-- Confirm activity shows the selected account metadata and explains that full
-  vault unlock + credential result is not wired yet.
-- Credential Exchange is intentionally not registered: the former receive
-  activity discarded every import without parsing or confirmation.
+## 使用与验收
 
-Shared conversion contract: `core/pass_core/js/credential_exchange_cxf.js`.
+1. 使用项目要求的 JDK（开发工具包）及 Android SDK（开发工具包），运行 `./gradlew testDebugUnitTest :app:assembleDebug`。
+2. 在 Android 14+ 测试设备安装调试 APK（安装包），打开 Pass 并准备主密码。
+3. 导入 V2 同步包并首次设置主密码；加密包另填同步密钥。
+4. 在系统密码与通行密钥设置中启用 Pass。
+5. 用请求密码的测试应用选择合成账号，输入主密码并确认提供密码；再测试新密码保存。
+6. 检查错误密码、取消、进程重启、无匹配账号和导入替换后原密文备份。
 
-## Demo vault
+单测覆盖首尾空格、错误密码、密文与索引篡改、同步包解密，以及索引不包含密码等秘密字段。系统弹窗和实际密码结果还需设备验收。
 
-### Default (seeded)
+## 当前限制
 
-On first `loadDemoAccounts`, if `filesDir/pass_demo_vault.json` is missing the
-app copies `app/src/main/assets/pass_demo_vault.json` into the sandbox.
+尚无通行密钥创建/获取、自动同步、Credential Exchange（凭据交换）和应用签名/网站域关联验证。查询当前可展示全部账号并按系统允许用户名过滤，用户需检查请求应用；不能把本模块视为完整移动管理端。
 
-### Install / override with adb
-
-```bash
-PKG=com.pass.credentialprovider
-
-# Write a custom vault into the app sandbox (debuggable builds)
-adb shell run-as "$PKG" sh -c 'cat > files/pass_demo_vault.json' <<'EOF'
-{
-  "accounts": [
-    {
-      "id": "demo-1",
-      "username": "alice@example.com",
-      "sites": ["example.com"],
-      "isDeleted": false
-    }
-  ]
-}
-EOF
-
-# Or push a local file
-adb push ./my_vault.json /data/local/tmp/pass_demo_vault.json
-adb shell run-as "$PKG" cp /data/local/tmp/pass_demo_vault.json files/pass_demo_vault.json
-```
-
-Schema (do **not** put real passwords in the query-phase demo file):
-
-```json
-{
-  "accounts": [
-    {
-      "id": "demo-1",
-      "username": "alice",
-      "sites": ["example.com"],
-      "isDeleted": false
-    }
-  ]
-}
-```
-
-## How to test selectable entries
-
-1. **Build & install**
-
-   ```bash
-   cd apps/android_credential_provider
-   # Use JDK 25 LTS. Install Android SDK Platform 36 first.
-   ./gradlew testDebugUnitTest :app:assembleDebug
-   adb install -r app/build/outputs/apk/debug/app-debug.apk
-   ```
-
-2. **Enable the provider**  
-   System settings → *Passwords, passkeys & autofill* / preferred service (OEM wording
-   varies) and enable **Pass** as a credential provider.
-
-3. **Confirm demo vault**  
-   Open the app (settings activity) or watch logcat:
-
-   ```bash
-   adb logcat -s PassProviderRepo
-   ```
-
-   Expect a seed log and later `demoAccounts=N` / `returning N password entries`.
-
-4. **Trigger Credential Manager get**  
-   Use an app that requests a password via Credential Manager (Android 14+), or a
-   harness calling `CredentialManager.getCredential` with `GetPasswordOption`.
-   Pass should appear in the system account picker with demo usernames.
-
-5. **Select an account**  
-   Choosing an entry opens `PassCredentialSettingsActivity` with account id /
-   username / sites. The screen states that password fill requires vault unlock
-   (not implemented). Credential Manager will not receive a password until the
-   unlock + PendingIntent result path is completed.
-
-6. **Create flow (stub)**  
-   Create requests return a single `CreateEntry` that opens the same activity
-   with `pass.action=create`.
-
-## Dependencies
-
-`app/build.gradle.kts`:
-
-- `androidx.credentials:credentials:1.7.0-alpha02`
-- `compileSdk` / `targetSdk` 36, `minSdk` 34
-
-API used for entries (verified against the 1.7.0-alpha02 AAR):
-
-```text
-PasswordCredentialEntry.Builder(context, username, pendingIntent, beginGetPasswordOption)
-  .setDisplayName(...)
-  .build()
-```
-
-## Not yet wired
-
-- Encrypted vault unlock and real password credential results
-- Passkey create/get support and public-key capability declaration
-- Credential Exchange parsing, preview, confirmation, and durable import
-- Finishing the activity with `PendingIntentHandler.setGetCredentialResponse`
-- Site/domain filtering for calling apps (demo returns all non-deleted accounts,
-  optionally filtered by `BeginGetPasswordOption.allowedUserIds`)
+[实施记录](../../docs/20261213-0400-Android加密保险库与密码提供者闭环-GPT-6.md) · [当前能力基准](../../docs/current-app-extension-implementation-reference-zh.md)

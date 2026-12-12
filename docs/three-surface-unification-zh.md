@@ -40,7 +40,7 @@ UI 当前调用 71 个命令。
 | 能力 | Tauri | Docker Web | Chrome Web 扩展 |
 |---|---|---|---|
 | 账号/文件夹/排序/回收站主流程 | 已接入 | 已接入 | 已接入 |
-| 字段级同步合并 | Rust Core | Rust Core | JS 本地合并（自建服务器可用） |
+| 字段级同步合并 | Rust Core | Rust Core | 同一 Rust Core 编译的 WebAssembly（网页汇编） |
 | 文件夹顺序同步 | 已接入 | 已接入 | 已接入 |
 | 文件夹去重 | 已接入 | 已接入 | 已接入 |
 | WebDAV | 已接入 | 已接入 | 已接入（后台调度） |

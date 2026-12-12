@@ -13,7 +13,7 @@
 |---|---|---|---|---|
 | Tauri 桌面 | `PassDesktop.app`，也可构建 Windows/Linux | `apps/codex-tauri/src` | `apps/codex-tauri/src-tauri` | Rust `pass_merge::v2` |
 | Docker Web | `apps/pass-web` 暴露网页端口 | 读取 Tauri 生成的同一份 `dist` | `/api/invoke/:command` | Rust `pass_merge::v2` |
-| Chrome Web 扩展 | `apps/extension_chrome_web` | 构建时从 Tauri UI 生成 | `extension-bridge.js` | 同源 JS 实现，必须与 Rust 黄金向量对拍 |
+| Chrome Web 扩展 | `apps/extension_chrome_web` | 构建时从 Tauri UI 生成 | `extension-bridge.js` | Rust 核心编译的 WebAssembly（网页汇编），另保留 JS（脚本语言）参考对拍 |
 
 “三端统一”只表示：管理 UI 单源、UI 使用的命令名都有适配、核心数据语义有共同契约。它**不表示**三端存储介质、系统能力、返回对象形状、锁运行时或合并语言实现完全相同。
 
@@ -93,7 +93,7 @@
 
 ### 5.1 合并规则
 
-- Tauri/Web 的运行时权威是 Rust `pass_merge::v2`；Chrome 使用 JS 同源实现并由黄金向量约束。
+- Tauri/Web 的运行时权威是 Rust `pass_merge::v2`；Chrome 的后台、共享设置页与管理桥使用同一核心的 WebAssembly（网页汇编）模块，JS（脚本语言）版本作为参考对拍。
 - 标量字段采用字段级 LWW：先比较字段时间戳，再比较设备名和值，保证相同输入得到确定结果。
 - 账号级元数据时间戳并列时，按创建设备、最后操作设备、历史账号 ID、主站点、创建用户名和稳定记录 ID 组成的稳定键选择来源；正反向输入不能改变结果。
 - 纯合并函数禁止读取当前墙钟。关系墓碑只能使用载荷中已有的活动时间，否则预览、条件写入重试和下一轮同步会不断产生新状态。
@@ -127,7 +127,7 @@
 | Chrome Web | `chrome.storage.local` 中的加密管理工作区 | 本地 AES-GCM 加密设置、UI 偏好和创建服务草稿 | 管理页写入后镜像后台；单次后台 IndexedDB 写事务覆盖账号/文件夹/Passkey/布局集合 |
 | Chrome 后台填充层 | IndexedDB `pass.local.db.v1` 业务集合镜像 | 数据密钥由扩展本地保存 | 填充/WebAuthn/后台同步写入后广播回管理页 |
 
-Docker Web 必须单实例运行。同一个 `/data` 目录不能同时挂给两个写进程，否则两个进程各自加载旧状态后可能发生最后写入者覆盖。Tauri 当前也没有为两个同时运行的应用实例提供文件级 revision/CAS 保证。
+Docker Web 和 Tauri 都对数据目录持有内核排他锁，第二写进程会被拒绝，异常终止后由内核释放。不要删除锁文件绕过单实例。账号编辑表单保存固定打开时的业务版本，冲突保留输入；设置变化和等价回显不增加业务版本。
 
 Chrome 后台 Service Worker 的 `chrome.storage.session` 锁记录是唯一权威状态。popup 与管理页只订阅 `PASS_LOCK_STATE_CHANGED`：收到锁定事件后先禁用交互、清除会话数据密钥，再清除账号、历史与同步密钥输入；即使会话存储删除失败，页面内存仍必须清空。连续锁定/解锁通知在每个页面内串行处理，解锁不能越过尚未完成的锁定清理。收到解锁事件后重新从加密存储加载。页面可请求“立即锁定”，但不能自行把状态改为已解锁。
 
@@ -263,14 +263,14 @@ Chrome 有管理页工作区快照和后台同步安全快照两种本地来源�
 ## 12. 已知尚未统一和不能误解的地方
 
 1. Chrome 锁定状态已由后台收口，但锁配置和业务数据仍分别存放在 `chrome.storage.local`、`chrome.storage.session` 与 IndexedDB；后续迁移必须保持锁定事件先清密钥、再清业务视图的顺序。
-2. Chrome 的 JS merge 不是 Rust/WASM 运行时；正确性依赖黄金向量和桥接测试。
+2. Chrome 生产合并已使用 Rust/WebAssembly（网页汇编）。单缓冲区 32 MiB，总缓冲区 64 MiB，最多 16 个句柄；超限返回明确错误，JS（脚本语言）参考仍执行 48 组对拍。
 3. 高风险同步、同步包、撤销/重做/快照恢复命令返回结构化对象；普通写命令 `delete_folder`、`set_account_folders`、`set_accounts_folders`、`set_accounts_pinned`、`restore_account`、`hard_delete_account` 成功统一返回布尔值 `true`；批量删除/恢复/清空仍返回数字 count，创建/编辑仍返回实体对象。锁设置、偏好设置等无业务载荷命令仍可返回 `null`，不能把它们误认为业务写入成功契约。
 4. Docker Web 是单用户、单进程 vault，没有 Cookie 会话、多租户授权、WebAuthn 登录或跨进程 CAS。
 5. Tauri/Web 数据目录分别由内核排他锁保持单写实例。账号表单保存携带打开时的业务版本，旧表单冲突后保留输入；该范围并不覆盖全部旧命令的跨进程写协议。
 6. Swift 已加入每文件夹 `regularAccountIds` 及其时间戳/设备名，并在同步合并与文件夹成员变更时保留；仍需通过真实跨端 round-trip 测试继续验证历史数据迁移。
 7. Firefox、Safari、Android 和旧 Swift 没有被命令矩阵证明与三端管理面等价。
 
-8. Android Provider 当前只声明密码能力并返回不含密码的 demo 查询条目；真实 vault 解锁、密码结果、Passkey 和 Credential Exchange 均未实现，不能作为生产 Provider 发布。仓库包含 Gradle Wrapper，CI 已配置单元测试与 debug APK 构建，但这不代表凭据回填可用。Safari Web Extension 构建包只包含 `dist`、HTML/CSS、manifest 和图标等运行资源，不再携带 `node_modules`、README、构建脚本或重复源码；这不改变 Safari 未纳入三端命令矩阵的事实。
+8. Android Provider（凭据提供者）已实现主密码加密保险库、V2 包导入、系统密码创建与获取结果；查询读取公开的用户名/站点索引，解锁时认证索引。编译和单测通过，手机系统交互尚未实测。通行密钥、Credential Exchange（凭据交换）、域关联验证及自动同步未实现。Safari Web Extension（浏览器扩展）无签名构建通过，签名安装及系统交互仍需目标设备。
 9. 软件 Passkey 私钥是可同步材料，不具备硬件认证器不可导出的安全属性。
 10. 同步服务器限流按 TCP 对端 IP，反向代理部署必须额外设计可信代理策略。
 11. `pass.data.v2` 机器 Schema 需要与 Rust/JS 当前字段同步维护；新增顺序或墓碑字段时必须同时改两份 Schema 和黄金向量。
@@ -285,7 +285,7 @@ Chrome 有管理页工作区快照和后台同步安全快照两种本地来源�
 20. 扩展选项页和后台自动同步共享 `chrome.storage.session` 短时互斥锁，异常退出由过期时间释放。
 21. 服务端 `X-Sync-Revision` 是 scope 内连续 revision；`version_id` 仍是全局历史行 ID，旧数据库启动时会补齐 scope revision。
 22. 合并交换律不仅约束密码等字段值，也约束创建设备、最后操作设备、Passkey 更新设备和删除设备等元数据；任何 `>=` 隐式左侧优先或合并过程读取 `Date.now()` 都会破坏双客户端收敛。
-23. Chrome 真实页面验收使用 `scripts/fixtures/extension-autofill.html`。内容脚本注入、版本标记和页面无脚本错误可在本地 HTTP 页面验证；账号选择器只有在当前扩展存储存在匹配账号且扩展管理页可用时才可验证。Chrome 安全策略禁止自动化直接打开 `chrome://extensions/` 或 `chrome-extension://` 管理页，不能把“无账号时不显示选择器”误判为注入失败。
+23. Chrome 真实页面验收使用 `scripts/fixtures/extension-autofill.html`；扩展与网页回归使用持久 Chromium（浏览器）上下文加载真实扩展并访问其管理页。特定用户浏览器控制工具可能限制内部地址，这不属于所有自动化环境的浏览器限制。账号选择器需有匹配账号，不能把空库无选择器误判为注入失败。
 24. 一次鼠标点击输入框会依次触发 `pointerdown`、`focusin`、`click`，三个监听器不能分别查询账号。内容脚本以“输入框对象 + 650ms”认领一次用户激活：同一次点击只发起一次账号列表请求，因此有账号时只开一个选择器、无账号或锁定时也只提示一次；切换到另一输入框或时间窗结束后仍允许重新打开。
 25. 网页内的成功、警告、错误、无匹配账号和 Passkey 提示统一由内容脚本的单一 toast 实现渲染。宿主使用 closed Shadow DOM 隔离网页 CSS，并优先进入 manual Popover top layer，固定在浏览器视口右上角；不支持 Popover 时才回退到带 `!important` 关键定位的 fixed 容器。并行安装旧扩展和新扩展时按三段版本号裁决 UI 所有权，新版本必须接管旧版本，同版本才按扩展 ID 破平。`scripts/fixtures/extension-toast-hostile.html` 故意使用全局超大字号、错误绝对定位和根节点变换验证这些约束。
 26. 密码账号选择框与 Passkey 选择框均固定在视口右上角，并优先使用 manual Popover top layer，避免被登录页的输入框、堆叠上下文或页面 CSS 遮挡。WebAuthn 主世界注入覆盖所有认证子框架（含 `about:blank`）；读取请求不以 `allowCredentials.transports` 排除 Pass。只有没有匹配 Pass 通行密钥，或用户在 Pass 选择框中明确切换浏览器时，才会调用浏览器原生通行密钥；扩展通信和超时错误必须返回页面，不能静默回退。

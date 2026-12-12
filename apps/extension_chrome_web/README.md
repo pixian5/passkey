@@ -38,9 +38,9 @@
 - 自建服务器版本列表与恢复已实现，使用 `/v2/sync/versions`。
 - 浏览器自动填充、账号选择、保存/更新确认浮窗和 WebAuthn 注入是扩展独有能力，不要求与完整管理页像素一致。
 
-加密管理工作区与设置保存在本扩展独立的 `chrome.storage.local`；账号、文件夹、Passkey 和布局顺序还会在同一事务中镜像到后台 IndexedDB，供 popup、填充和 WebAuthn 使用。管理页与后台目前各有锁运行时，依靠消息同步数据，但锁状态机尚未完全合一。
+加密管理工作区与设置保存在本扩展独立的 `chrome.storage.local`；业务集合镜像到后台 IndexedDB（浏览器数据库），供填充与通行密钥使用。锁状态由后台统一裁决，管理页收到锁定事件清除会话。页面保存通过同源互斥重读密文，旧表单版本不匹配时拒绝覆盖。
 
-首次加载不会自动读取其它扩展 ID 的 Chrome Storage 或 IndexedDB，请通过同步包、同步服务器或 CSV 导入。72 个 UI 命令都有 bridge 入口不等于所有平台能力都支持，具体以 `health_check.capabilities` 和主实现基准为准。
+首次加载不会自动读取其它扩展 ID 的存储，请通过同步包、同步服务器或 CSV（表格文本）导入。71 个管理命令有适配入口，能力仍以 `health_check.capabilities` 为准。生产合并使用 Rust 核心的 WebAssembly（网页汇编），构建前从仓库根目录运行 `node scripts/build-merge-wasm.mjs`。
 
 ## 网页内浮窗
 
