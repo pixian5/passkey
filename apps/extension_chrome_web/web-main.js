@@ -1672,8 +1672,11 @@ const populateFolderSelect = (selected = []) => {
   });
 };
 
+let editorRevision = null;
 const openEdit = (account = null) => {
   if (!els.editModal) return;
+  // 固定表单打开时的版本，后台刷新不能把旧输入伪装成新版本。
+  editorRevision = state.businessRevision;
   const cfg = formatAccountEditModalConfig(account, filter, uiPrefs);
   const card = els.editModal.querySelector(".account-editor-card");
   card?.classList.toggle("account-create-card", cfg.isNew);
@@ -1720,6 +1723,7 @@ const openEdit = (account = null) => {
 
 const closeEdit = () => {
   if (els.editModal) els.editModal.hidden = true;
+  editorRevision = null;
 };
 
 const decodeQrFile = async (file) => {
@@ -2944,19 +2948,19 @@ const saveAccount = async () => {
   if (!id) toastWarn("正在创建账号，请稍候…");
   try {
     if (id) {
-      await invoke("update_account", { id, input: payload });
-      await invoke("set_account_folders", { id, folderIds });
+      await invoke("update_account", {
+        id, input: payload, folderIds, expectedRevision: editorRevision,
+      });
       toastSuccess("已保存");
     } else {
-      const created = await invoke("create_account", { input: payload });
-      if (folderIds.length && created) {
-        await invoke("set_account_folders", { id: accountKey(created), folderIds });
-      }
+      await invoke("create_account", { input: payload, expectedRevision: editorRevision });
       toastSuccess("账号已创建");
     }
     await refreshState();
     closeEdit();
   } catch (err) {
+    // 冲突时刷新列表供下次重新打开，当前表单及版本保持原样。
+    if (String(err).includes("LOCAL_CHANGED")) await refreshState().catch(() => {});
     toastError(`保存失败：${err}`);
   } finally {
     restoreButton();

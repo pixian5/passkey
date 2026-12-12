@@ -34,7 +34,7 @@
 
 ### 2.2 命令覆盖
 
-UI 当前调用 72 个命令。
+UI 当前调用 71 个命令。
 重叠能力：账号/文件夹 CRUD、排序、置顶、回收站、撤销重做、历史、同步设置、同步预览/合并、同步包导入导出、CSV、快照、主密码锁。
 
 | 能力 | Tauri | Docker Web | Chrome Web 扩展 |
@@ -242,7 +242,7 @@ cd apps/pass-web && cargo test && cargo build --release
 
 旧 Chrome 壳和专用构建入口已移除；Chrome 只加载 `apps/extension_chrome_web`。
 
-## 8. 当前对齐结论（版本 2.2.6）
+## 8. 当前对齐结论（版本 2.2.7）
 
 已对齐并必须保持：
 

@@ -19,14 +19,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use tauri::{AppHandle, Manager};
 
-#[cfg(target_os = "macos")]
-use crate::local_vault;
+use crate::{local_vault, vault_key};
 
 const LOCK_FILE: &str = "app_lock.json";
 const SECRETS_FILE: &str = "sync_secrets.enc";
 const BIOMETRIC_SESSION_FILE: &str = "biometric_session.enc";
-#[cfg(target_os = "macos")]
-const BIOMETRIC_SESSION_SCOPE: &str = "pass.tauri.biometric_session.v1";
 const PBKDF2_ITERS: u32 = 310_000;
 const SALT_LEN: usize = 16;
 const KEY_LEN: usize = 32;
@@ -98,6 +95,10 @@ struct AppLockRecord {
     prefer_biometrics: bool,
     #[serde(default = "default_background_lock_delay_seconds")]
     background_lock_delay_seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wrapped_vault_key: Option<vault_key::WrappedKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unprotected_vault_key: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -195,6 +196,153 @@ fn save_record(data_dir: &Path, record: &AppLockRecord) -> Result<(), String> {
     write_private_file_atomic(&path, raw.as_bytes())
 }
 
+fn remove_raw_vault_key(data_dir: &Path) -> Result<(), String> {
+    let path = data_dir.join(local_vault::KEY_FILE);
+    if path.exists() {
+        std::fs::remove_file(path).map_err(|e| format!("删除裸数据密钥失败: {e}"))?;
+        crate::durable_fs::sync_directory(data_dir).map_err(|e| e.to_string())?;
+    }
+    // 旧指纹缓存依赖裸数据密钥，升级后必须由系统钥匙串重新建立。
+    let legacy = data_dir.join(BIOMETRIC_SESSION_FILE);
+    if legacy.exists() {
+        std::fs::remove_file(legacy).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProtectionBackup {
+    version: u32,
+    lock: AppLockRecord,
+    files: std::collections::BTreeMap<String, vault_key::WrappedKey>,
+}
+
+fn backup_before_protection(
+    data_dir: &Path,
+    record: &AppLockRecord,
+    master: &[u8; KEY_LEN],
+) -> Result<(), String> {
+    fn collect(
+        root: &Path,
+        dir: &Path,
+        master: &[u8; KEY_LEN],
+        files: &mut std::collections::BTreeMap<String, vault_key::WrappedKey>,
+    ) -> Result<(), String> {
+        for item in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let item = item.map_err(|e| e.to_string())?;
+            let path = item.path();
+            let kind = item.file_type().map_err(|e| e.to_string())?;
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or("备份文件名无效")?;
+            if name == "protected-backups"
+                || name.ends_with(".lock")
+                || name.ends_with("-wal")
+                || name.ends_with("-shm")
+                || name.ends_with(".tmp")
+                || name == BIOMETRIC_SESSION_FILE
+            {
+                continue;
+            }
+            if kind.is_symlink() {
+                return Err("备份目录包含符号链接，拒绝跨目录读取".into());
+            }
+            if kind.is_dir() {
+                collect(root, &path, master, files)?;
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let bytes = if name == "pass-tauri.db" {
+                // 用 SQLite 一致性快照包含 WAL 中已提交的修改。
+                let temporary = root.join(format!(".backup-{}.tmp", uuid::Uuid::new_v4()));
+                let conn = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
+                conn.execute("VACUUM INTO ?1", [temporary.to_string_lossy().as_ref()])
+                    .map_err(|e| format!("备份数据库失败: {e}"))?;
+                let result = std::fs::read(&temporary).map_err(|e| e.to_string());
+                let _ = std::fs::remove_file(temporary);
+                result?
+            } else {
+                std::fs::read(&path).map_err(|e| e.to_string())?
+            };
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.insert(relative, vault_key::wrap(master, &bytes)?);
+        }
+        Ok(())
+    }
+    let mut files = std::collections::BTreeMap::new();
+    collect(data_dir, data_dir, master, &mut files)?;
+    let backup = ProtectionBackup {
+        version: 1,
+        lock: record.clone(),
+        files,
+    };
+    let target = data_dir.join("protected-backups").join(format!(
+        "before-key-protection-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(target.parent().ok_or("备份路径无父目录")?)
+        .map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(&backup).map_err(|e| e.to_string())?;
+    local_vault::write_private_atomically(&target, &bytes)?;
+    eprintln!("已保存主密码加密恢复备份: {}", target.display());
+    Ok(())
+}
+
+pub fn restore_protection_backup(
+    backup: &Path,
+    target: &Path,
+    password: &str,
+) -> Result<(), String> {
+    let backup: ProtectionBackup =
+        serde_json::from_slice(&std::fs::read(backup).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if backup.version != 1 {
+        return Err("恢复备份版本不支持".into());
+    }
+    let salt = STANDARD
+        .decode(&backup.lock.salt_b64)
+        .map_err(|e| e.to_string())?;
+    let key = derive_key(password, &salt, backup.lock.iterations)?;
+    if verifier_from_key(&key) != backup.lock.verifier_b64 {
+        return Err("恢复备份主密码错误".into());
+    }
+    if target.exists() {
+        return Err("恢复目标必须是新的空路径".into());
+    }
+    // 先全部认证解密，再创建目标，错误密码或损坏备份不能留下半份恢复结果。
+    let mut files = Vec::new();
+    for (name, wrapped) in backup.files {
+        let relative = Path::new(&name);
+        if relative
+            .components()
+            .any(|value| !matches!(value, std::path::Component::Normal(_)))
+        {
+            return Err("备份含越界路径".into());
+        }
+        files.push((relative.to_path_buf(), vault_key::unwrap(&key, &wrapped)?));
+    }
+    std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
+    for (name, bytes) in files {
+        local_vault::write_private_atomically(&target.join(name), &bytes)?;
+    }
+    // 完成后立即保护旧格式备份中的数据密钥。
+    let data_key = local_vault::load_or_create_key(target)?;
+    let mut record = backup.lock;
+    record.enabled = true;
+    record.unprotected_vault_key = None;
+    record.wrapped_vault_key = Some(vault_key::wrap(&key, &data_key)?);
+    save_record(target, &record)?;
+    remove_raw_vault_key(target)?;
+    Ok(())
+}
+
 fn derive_key(password: &str, salt: &[u8], iterations: u32) -> Result<[u8; KEY_LEN], String> {
     let mut key = [0u8; KEY_LEN];
     pbkdf2::<HmacSha256>(password.as_bytes(), salt, iterations, &mut key)
@@ -268,6 +416,10 @@ impl AppLockState {
             // Lock disabled → treat as unlocked for vault access
             guard.unlocked = true;
         }
+        if enabled && !guard.unlocked {
+            vault_key::clear(data_dir);
+            guard.session_key = None;
+        }
         AppLockPublicState {
             enabled,
             locked: enabled && !guard.unlocked,
@@ -276,7 +428,7 @@ impl AppLockState {
             lock_policy: policy,
             prefer_biometrics,
             background_lock_delay_seconds: background_delay,
-            biometric_ready: data_dir.join(BIOMETRIC_SESSION_FILE).is_file(),
+            biometric_ready: data_dir.join("biometric-keychain-ready").is_file(),
         }
     }
 
@@ -327,8 +479,16 @@ impl AppLockState {
             lock_policy,
             prefer_biometrics,
             background_lock_delay_seconds: background_lock_delay_seconds.clamp(0, 3600),
+            wrapped_vault_key: None,
+            unprotected_vault_key: None,
         };
+        let mut record = record;
+        let data_key = local_vault::load_or_create_key(data_dir)?;
+        backup_before_protection(data_dir, &record, &key)?;
+        record.wrapped_vault_key = Some(vault_key::wrap(&key, &data_key)?);
         save_record(data_dir, &record)?;
+        vault_key::cache(data_dir, data_key)?;
+        remove_raw_vault_key(data_dir)?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.unlocked = true;
         guard.session_key = Some(key);
@@ -342,8 +502,12 @@ impl AppLockState {
     /// Disable after the caller has already verified the password and safely
     /// migrated any session-key-encrypted data out of the lock domain.
     pub fn disable_unlocked(&self, data_dir: &Path) -> Result<AppLockPublicState, String> {
+        let data_key = local_vault::load_or_create_key(data_dir)?;
         if let Some(mut record) = load_record(data_dir) {
+            // 关闭保护和释放裸密钥同文件原子提交，避免中断时状态与保护范围矛盾。
             record.enabled = false;
+            record.wrapped_vault_key = None;
+            record.unprotected_vault_key = Some(STANDARD.encode(data_key));
             save_record(data_dir, &record)?;
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,8 +517,9 @@ impl AppLockState {
     }
 
     pub fn unlock(&self, data_dir: &Path, password: &str) -> Result<AppLockPublicState, String> {
-        let record = load_record(data_dir).ok_or_else(|| "尚未设置主密码".to_string())?;
+        let mut record = load_record(data_dir).ok_or_else(|| "尚未设置主密码".to_string())?;
         if !record.enabled {
+            let _ = std::fs::remove_file(data_dir.join("biometric-keychain-ready"));
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.unlocked = true;
             drop(guard);
@@ -371,11 +536,28 @@ impl AppLockState {
         if !timing_eq(&actual, &expected) {
             return Err("主密码错误".into());
         }
+        let data_key = if let Some(wrapped) = &record.wrapped_vault_key {
+            let raw = vault_key::unwrap(&key, wrapped)?;
+            <[u8; KEY_LEN]>::try_from(raw.as_slice()).map_err(|_| "数据密钥长度无效")?
+        } else {
+            let raw = local_vault::load_or_create_key(data_dir)?;
+            backup_before_protection(data_dir, &record, &key)?;
+            record.wrapped_vault_key = Some(vault_key::wrap(&key, &raw)?);
+            record.unprotected_vault_key = None;
+            save_record(data_dir, &record)?;
+            raw
+        };
+        vault_key::cache(data_dir, data_key)?;
+        remove_raw_vault_key(data_dir)?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.unlocked = true;
         guard.session_key = Some(key);
         guard.last_activity_ms = now_ms();
         drop(guard);
+        if secrets_path(data_dir).is_file() {
+            let (token, sync_key) = self.open_sync_secrets(data_dir)?;
+            self.seal_sync_secrets(data_dir, &token, &sync_key)?;
+        }
         Ok(self.public_state(data_dir))
     }
 
@@ -386,12 +568,12 @@ impl AppLockState {
             .path()
             .app_local_data_dir()
             .map_err(|e| format!("解析应用数据目录失败: {e}"))?;
-        local_vault::write_text(
-            &dir,
-            &dir.join(BIOMETRIC_SESSION_FILE),
-            BIOMETRIC_SESSION_SCOPE,
-            &STANDARD.encode(key),
-        )
+        run_biometric_helper_cmd(
+            app,
+            &["--store", &biometric_service(&dir)],
+            Some(&STANDARD.encode(key)),
+        )?;
+        local_vault::write_private_atomically(&dir.join("biometric-keychain-ready"), b"1")
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -405,13 +587,7 @@ impl AppLockState {
         app: &AppHandle,
         data_dir: &Path,
     ) -> Result<AppLockPublicState, String> {
-        let raw = local_vault::read_text(
-            data_dir,
-            &data_dir.join(BIOMETRIC_SESSION_FILE),
-            BIOMETRIC_SESSION_SCOPE,
-        )?
-        .ok_or_else(|| "尚未使用主密码初始化指纹解锁".to_string())?;
-        run_biometric_helper(app)?;
+        let raw = run_biometric_helper_cmd(app, &["--load", &biometric_service(data_dir)], None)?;
         let bytes = STANDARD
             .decode(raw.trim())
             .map_err(|_| "指纹解锁返回的会话密钥无效".to_string())?;
@@ -424,6 +600,23 @@ impl AppLockState {
         }
         let mut key = [0u8; KEY_LEN];
         key.copy_from_slice(&bytes);
+        if !timing_eq(
+            &Sha256::digest(key),
+            &STANDARD
+                .decode(&record.verifier_b64)
+                .map_err(|_| "指纹凭据无效")?,
+        ) {
+            return Err("指纹凭据已过期，请用主密码解锁".into());
+        }
+        let wrapped = record
+            .wrapped_vault_key
+            .as_ref()
+            .ok_or("请先用主密码完成数据密钥升级")?;
+        let data_key = vault_key::unwrap(&key, wrapped)?;
+        vault_key::cache(
+            data_dir,
+            <[u8; KEY_LEN]>::try_from(data_key.as_slice()).map_err(|_| "数据密钥无效")?,
+        )?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.unlocked = true;
         guard.session_key = Some(key);
@@ -448,6 +641,8 @@ impl AppLockState {
             .app_local_data_dir()
             .map_err(|e| format!("解析应用数据目录失败: {e}"))?;
         let _ = std::fs::remove_file(dir.join(BIOMETRIC_SESSION_FILE));
+        run_biometric_helper_cmd(app, &["--delete", &biometric_service(&dir)], None)?;
+        let _ = std::fs::remove_file(dir.join("biometric-keychain-ready"));
         Ok(())
     }
 
@@ -460,6 +655,7 @@ impl AppLockState {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.unlocked = false;
         guard.session_key = None;
+        vault_key::clear(data_dir);
         drop(guard);
         self.public_state(data_dir)
     }
@@ -551,6 +747,12 @@ impl AppLockState {
         if !timing_eq(&Sha256::digest(old_key), &expected) {
             return Err("原主密码错误".into());
         }
+        let data_key = if let Some(wrapped) = &record.wrapped_vault_key {
+            let raw = vault_key::unwrap(&old_key, wrapped)?;
+            <[u8; KEY_LEN]>::try_from(raw.as_slice()).map_err(|_| "数据密钥长度无效")?
+        } else {
+            local_vault::load_or_create_key(data_dir)?
+        };
         // Load the currently sealed secrets under the OLD session key before we
         // swap keys. Establish the old key as the session key so open works even
         // if the app was unlocked via biometrics.
@@ -585,14 +787,22 @@ impl AppLockState {
         record.salt_b64 = STANDARD.encode(new_salt);
         record.verifier_b64 = verifier_from_key(&new_key);
         record.iterations = PBKDF2_ITERS;
+        record.wrapped_vault_key = Some(vault_key::wrap(&new_key, &data_key)?);
+        record.unprotected_vault_key = None;
+        let _ = std::fs::remove_file(data_dir.join("biometric-keychain-ready"));
         save_record(data_dir, &record)?;
+        vault_key::cache(data_dir, data_key)?;
+        remove_raw_vault_key(data_dir)?;
         // Install the new session key. The v3 file is intentionally retained;
-        // later normal saves compact it back to a single v2 slot.
+        // 提交后压缩为新槽。崩溃遗留双槽会在下一次成功解锁时清理。
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.unlocked = true;
             guard.session_key = Some(new_key);
             guard.last_activity_ms = now_ms();
+        }
+        if has_sealed_secrets {
+            self.seal_sync_secrets(data_dir, &token, &encryption_key)?;
         }
         Ok(self.public_state(data_dir))
     }
@@ -764,17 +974,42 @@ fn biometric_helper_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn run_biometric_helper_cmd(app: &AppHandle, args: &[&str]) -> Result<(), String> {
+fn biometric_service(dir: &Path) -> String {
+    format!(
+        "com.pixian5.pass.vault.{}",
+        STANDARD.encode(Sha256::digest(dir.to_string_lossy().as_bytes()))
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn run_biometric_helper_cmd(
+    app: &AppHandle,
+    args: &[&str],
+    input: Option<&str>,
+) -> Result<String, String> {
     let helper = biometric_helper_path(app)?;
     let mut command = Command::new(helper);
     command
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|e| format!("启动指纹解锁组件失败: {e}"))?;
+    if let Some(input) = input {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .ok_or("指纹组件输入不可用")?
+            .write_all(input.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
     let output = child
         .wait_with_output()
         .map_err(|e| format!("等待指纹解锁结果失败: {e}"))?;
@@ -786,18 +1021,13 @@ fn run_biometric_helper_cmd(app: &AppHandle, args: &[&str]) -> Result<(), String
             message
         });
     }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn run_biometric_helper(app: &AppHandle) -> Result<(), String> {
-    run_biometric_helper_cmd(app, &[])
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// Probe whether Touch ID / biometrics can be used (no prompt).
 #[cfg(target_os = "macos")]
 pub fn biometric_available(app: &AppHandle) -> bool {
-    run_biometric_helper_cmd(app, &["--check"]).is_ok()
+    run_biometric_helper_cmd(app, &["--check"], None).is_ok()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -813,6 +1043,125 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pass-tauri-app-lock-{name}-{}", now_ms()));
         std::fs::create_dir_all(&path).expect("create temporary lock directory");
         path
+    }
+
+    #[test]
+    fn protected_directory_copy_requires_password_and_backup_restores() {
+        let dir = test_dir("whole-vault");
+        let cipher = local_vault::encrypt_text(&dir, "test.account", "synthetic-account").unwrap();
+        std::fs::write(dir.join("record.enc"), &cipher).unwrap();
+        let state = AppLockState::default();
+        state
+            .enable(
+                &dir,
+                " master ",
+                " master ",
+                5,
+                AppLockPolicy::OnceUntilQuit,
+                false,
+                60,
+            )
+            .unwrap();
+        assert!(!dir.join(local_vault::KEY_FILE).exists());
+        let copied = dir.with_extension("copied");
+        std::fs::create_dir(&copied).unwrap();
+        for name in ["app_lock.json", "record.enc"] {
+            std::fs::copy(dir.join(name), copied.join(name)).unwrap();
+        }
+        assert!(local_vault::decrypt_text(&copied, "test.account", &cipher).is_err());
+        let copy_state = AppLockState::default();
+        assert!(copy_state.unlock(&copied, "master").is_err());
+        copy_state.unlock(&copied, " master ").unwrap();
+        assert_eq!(
+            local_vault::decrypt_text(&copied, "test.account", &cipher)
+                .unwrap()
+                .unwrap(),
+            "synthetic-account"
+        );
+        let backup = std::fs::read_dir(dir.join("protected-backups"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let restored = dir.with_extension("restored");
+        assert!(restore_protection_backup(&backup, &restored, "wrong").is_err());
+        assert!(!restored.exists());
+        restore_protection_backup(&backup, &restored, " master ").unwrap();
+        assert!(!restored.join(local_vault::KEY_FILE).exists());
+        let restored_state = AppLockState::default();
+        restored_state.unlock(&restored, " master ").unwrap();
+        assert_eq!(
+            local_vault::decrypt_text(&restored, "test.account", &cipher)
+                .unwrap()
+                .unwrap(),
+            "synthetic-account"
+        );
+        restored_state.disable_unlocked(&restored).unwrap();
+        vault_key::clear(&restored);
+        assert_eq!(
+            local_vault::decrypt_text(&restored, "test.account", &cipher)
+                .unwrap()
+                .unwrap(),
+            "synthetic-account"
+        );
+        for path in [&dir, &copied, &restored] {
+            vault_key::clear(path);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_key_protection_finishes_on_next_unlock() {
+        let dir = test_dir("interrupted-protection");
+        let cipher = local_vault::encrypt_text(&dir, "test.account", "before-crash").unwrap();
+        let raw = std::fs::read(dir.join(local_vault::KEY_FILE)).unwrap();
+        let state = AppLockState::default();
+        state
+            .enable(
+                &dir,
+                "old",
+                "old",
+                5,
+                AppLockPolicy::OnceUntilQuit,
+                false,
+                60,
+            )
+            .unwrap();
+        let old_record = std::fs::read(lock_path(&dir)).unwrap();
+        state.seal_sync_secrets(&dir, "token", "sync-key").unwrap();
+        state.change_password(&dir, "old", "new", "new").unwrap();
+        let new_record = std::fs::read(lock_path(&dir)).unwrap();
+        // 模拟记录提交后的裸密钥清理中断，下次解锁必须收尾。
+        std::fs::write(dir.join(local_vault::KEY_FILE), &raw).unwrap();
+        state.lock_now(&dir);
+        assert!(local_vault::decrypt_text(&dir, "test.account", &cipher).is_err());
+        let restarted = AppLockState::default();
+        assert!(restarted.unlock(&dir, "old").is_err());
+        restarted.unlock(&dir, "new").unwrap();
+        assert!(!dir.join(local_vault::KEY_FILE).exists());
+        assert_eq!(
+            restarted.open_sync_secrets(&dir).unwrap(),
+            ("token".into(), "sync-key".into())
+        );
+        // 模拟新记录提交前，旧记录仍能解开旧包装。
+        std::fs::write(lock_path(&dir), old_record).unwrap();
+        restarted.lock_now(&dir);
+        vault_key::clear(&dir);
+        // 此处只验证数据密钥包装，当前同步凭据已经完成新密码压缩。
+        let record: AppLockRecord =
+            serde_json::from_slice(&std::fs::read(lock_path(&dir)).unwrap()).unwrap();
+        let salt = STANDARD.decode(record.salt_b64).unwrap();
+        let old_key = derive_key("old", &salt, record.iterations).unwrap();
+        assert_eq!(
+            vault_key::unwrap(&old_key, record.wrapped_vault_key.as_ref().unwrap())
+                .unwrap()
+                .as_slice(),
+            raw
+        );
+        std::fs::write(lock_path(&dir), new_record).unwrap();
+        vault_key::clear(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

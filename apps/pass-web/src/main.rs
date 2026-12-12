@@ -363,6 +363,8 @@ fn safe_export_target(
 }
 
 fn private_file(path: &FsPath) {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2938,6 +2940,83 @@ fn duplicate_groups(accounts: &[PasswordAccount], folder_id: &str) -> Vec<Folder
         .collect()
 }
 
+fn check_editor_revision(v: &Vault, args: &Value) -> Result<(), String> {
+    if let Some(value) = args.get("expectedRevision") {
+        let expected = value
+            .as_i64()
+            .filter(|value| *value >= 0)
+            .ok_or("期望业务版本无效")?;
+        if expected != v.data.business_revision {
+            return Err(format!(
+                "LOCAL_CHANGED: 记录已被其他页面修改（期望 {expected}，实际 {}），当前输入已保留，请关闭后重新打开",
+                v.data.business_revision
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_account_folder_ids(folders: &[Folder], ids: &[String]) -> Result<(), String> {
+    if ids.iter().any(|id| {
+        !folders.iter().any(|folder| {
+            !folder.is_deleted
+                && !folder.is_permanently_deleted
+                && folder.id.eq_ignore_ascii_case(id)
+        })
+    }) {
+        return Err("包含不存在或已删除的文件夹".into());
+    }
+    Ok(())
+}
+
+fn apply_account_folder_ids(v: &mut Vault, id: &str, ids: Vec<String>) -> Result<(), String> {
+    let mut canonical = Vec::new();
+    for id in ids {
+        let folder = v
+            .data
+            .folders
+            .iter()
+            .find(|folder| {
+                !folder.is_deleted
+                    && !folder.is_permanently_deleted
+                    && folder.id.eq_ignore_ascii_case(&id)
+            })
+            .ok_or("包含不存在或已删除的文件夹")?;
+        if !canonical.contains(&folder.id) {
+            canonical.push(folder.id.clone());
+        }
+    }
+    let now = now_ms();
+    let device = v.data.device_name.clone();
+    let account = account_mut(&mut v.data.accounts, id).ok_or("未找到账号")?;
+    let previous = account.folder_ids.clone();
+    let added: Vec<_> = canonical
+        .iter()
+        .filter(|id| !previous.iter().any(|value| value.eq_ignore_ascii_case(id)))
+        .cloned()
+        .collect();
+    let removed: Vec<_> = previous
+        .iter()
+        .filter(|id| !canonical.iter().any(|value| value.eq_ignore_ascii_case(id)))
+        .cloned()
+        .collect();
+    account.folder_ids = canonical;
+    account.folder_id = account.folder_ids.first().cloned();
+    for folder in &added {
+        mark_folder_membership(account, folder, false, now, &device);
+    }
+    for folder in removed {
+        mark_folder_membership(account, &folder, true, now, &device);
+    }
+    account.updated_at_ms = now;
+    account.last_operated_device_name = device.clone();
+    for folder in added {
+        move_account_to_folder_top(&mut v.data.folders, &folder, id, now, &device);
+    }
+    normalize_order_state(&mut v.data);
+    Ok(())
+}
+
 fn run_local_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String> {
     let previous = v.clone();
     match do_command(v, command, args) {
@@ -3106,7 +3185,9 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             v.data.ui_prefs.clone()
         }),
         "set_ui_prefs" => {
-            v.data.ui_prefs = arg(&args, "prefs")?;
+            let prefs: Value = arg(&args, "prefs")?;
+            if v.data.ui_prefs == prefs { return Ok(json!(null)); }
+            v.data.ui_prefs = prefs;
             v.save()?;
             Ok(json!(null))
         }
@@ -3214,7 +3295,9 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             v.data.sync_settings.clone()
         }),
         "set_sync_settings" => {
-            v.data.sync_settings = arg(&args, "settings")?;
+            let settings: Value = arg(&args, "settings")?;
+            if v.data.sync_settings == settings { return Ok(json!(null)); }
+            v.data.sync_settings = settings;
             v.save()?;
             Ok(json!(null))
         }
@@ -3254,6 +3337,7 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             if name.trim().is_empty() {
                 return Err("设备名不能为空".into());
             }
+            if v.data.device_name == name.trim() { return Ok(json!(null)); }
             v.begin("修改设备名");
             v.data.device_name = name.trim().into();
             v.save()?;
@@ -3359,6 +3443,7 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             Ok(json!({ "message": format!("已重做：{}", entry.title) }))
         }
         "create_account" => {
+            check_editor_revision(v, &args)?;
             let input: AccountInput = arg(&args, "input")?;
             let sites = normalize_sites(input.sites);
             if sites.is_empty() {
@@ -3469,8 +3554,15 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             Ok(json!(null))
         }
         "update_account" => {
+            check_editor_revision(v, &args)?;
             let id: String = arg(&args, "id")?;
             let input: AccountInput = arg(&args, "input")?;
+            let folder_ids: Option<Vec<String>> = args.get("folderIds")
+                .map(|value| serde_json::from_value(value.clone()).map_err(|e| e.to_string()))
+                .transpose()?;
+            if let Some(ids) = &folder_ids {
+                validate_account_folder_ids(&v.data.folders, ids)?;
+            }
             let sites = normalize_sites(input.sites);
             if sites.is_empty() {
                 return Err("至少填写一个站点".into());
@@ -3509,6 +3601,9 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             }
             a.updated_at_ms = now;
             a.last_operated_device_name = device;
+            if let Some(ids) = folder_ids {
+                apply_account_folder_ids(v, &id, ids)?;
+            }
             v.save()?;
             Ok(json!(null))
         }
@@ -4178,49 +4273,10 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
         "set_account_folders" => {
             let id: String = arg(&args, "id")?;
             let ids: Vec<String> = arg(&args, "folderIds")?;
-            let active: BTreeSet<String> = v
-                .data
-                .folders
-                .iter()
-                .filter(|f| !f.is_deleted && !f.is_permanently_deleted)
-                .map(|f| f.id.to_ascii_lowercase())
-                .collect();
-            if ids
-                .iter()
-                .any(|x| !active.contains(&x.to_ascii_lowercase()))
-            {
-                return Err("包含不存在或已删除的文件夹".into());
-            }
+            check_editor_revision(v, &args)?;
+            validate_account_folder_ids(&v.data.folders, &ids)?;
             v.begin("调整账号文件夹");
-            let (added_folder_ids, removed_folder_ids, now, device);
-            {
-                let a = account_mut(&mut v.data.accounts, &id).ok_or("未找到账号")?;
-                let previous = a.folder_ids.clone();
-                added_folder_ids = ids.iter().filter(|folder_id| {
-                    !a.folder_ids
-                        .iter()
-                        .any(|current| current.eq_ignore_ascii_case(folder_id))
-                }).cloned().collect::<Vec<_>>();
-                removed_folder_ids = previous.iter().filter(|folder_id| {
-                    !ids.iter().any(|current| current.eq_ignore_ascii_case(folder_id))
-                }).cloned().collect::<Vec<_>>();
-                a.folder_ids = ids.clone();
-                a.folder_id = ids.first().cloned();
-                now = now_ms();
-                device = v.data.device_name.clone();
-                for folder_id in &added_folder_ids {
-                    mark_folder_membership(a, folder_id, false, now, &device);
-                }
-                for folder_id in &removed_folder_ids {
-                    mark_folder_membership(a, folder_id, true, now, &device);
-                }
-                a.updated_at_ms = now;
-                a.last_operated_device_name = device.clone();
-            }
-            for folder_id in added_folder_ids {
-                move_account_to_folder_top(&mut v.data.folders, &folder_id, &id, now, &device);
-            }
-            normalize_order_state(&mut v.data);
+            apply_account_folder_ids(v, &id, ids)?;
             v.save()?;
             Ok(json!(true))
         }
@@ -5481,6 +5537,40 @@ mod tests {
         let state = app_state(&vault.data);
         assert_eq!(state.business_revision, initial_rev + 2);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_editor_cannot_overwrite_fields_or_partially_change_folders() {
+        let dir = std::env::temp_dir().join(format!("pass-web-editor-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        let initial_revision = vault.data.business_revision;
+        let created = run_local_command(
+            &mut vault,
+            "create_account",
+            json!({
+                "input": {"sites":["editor.invalid"],"username":"before","note":"before"},
+                "expectedRevision": initial_revision,
+            }),
+        )
+        .unwrap();
+        let id = created["recordId"].as_str().unwrap().to_string();
+        let revision = vault.data.business_revision;
+        let first = json!({"id":id,"input":{"sites":["editor.invalid"],"username":"new","note":"new"},
+            "folderIds":[FIXED_FOLDER_ID], "expectedRevision":revision});
+        run_local_command(&mut vault, "update_account", first).unwrap();
+        let after = serde_json::to_value(&vault.data).unwrap();
+        let stale = json!({"id":id,"input":{"sites":["editor.invalid"],"username":"stale","note":"stale"},
+            "folderIds":[], "expectedRevision":revision});
+        assert!(run_local_command(&mut vault, "update_account", stale)
+            .unwrap_err()
+            .contains("LOCAL_CHANGED"));
+        assert_eq!(serde_json::to_value(&vault.data).unwrap(), after);
+        let invalid = json!({"id":id,"input":{"sites":["editor.invalid"],"username":"partial"},
+            "folderIds":["missing"], "expectedRevision":vault.data.business_revision});
+        assert!(run_local_command(&mut vault, "update_account", invalid).is_err());
+        assert_eq!(serde_json::to_value(&vault.data).unwrap(), after);
+        drop(vault);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 

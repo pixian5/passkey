@@ -22,6 +22,8 @@ mod durable_fs;
 mod local_vault;
 #[path = "../src/sync/mod.rs"]
 mod sync;
+#[path = "../src/vault_key.rs"]
+mod vault_key;
 
 use pass_merge::v2::{Folder, Passkey, PasswordAccount};
 use sync::pipeline::{

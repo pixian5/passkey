@@ -2,6 +2,7 @@ name: Pass CI
 
 on:
   workflow_call:
+  workflow_dispatch:
   push:
     branches: [master]
   pull_request:
@@ -34,8 +35,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m unittest discover -s tests -p 'test_*.py'
-      - run: python -m unittest discover -s ../../scripts/tests -p 'test_*.py'
+      - run: python -m venv .venv
+      - run: .venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -p 'test_*.py'
+      - run: .venv/bin/python -W error::ResourceWarning -m unittest discover -s ../../scripts/tests -p 'test_*.py'
 
   rust-core:
     runs-on: ubuntu-latest
@@ -48,10 +50,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: cargo test --workspace
-      - run: cargo build -p pass-merge --bin pass-merge-cli
+      - run: cargo test --workspace --locked
+      - run: cargo build -p pass-merge --bin pass-merge-cli --locked
       - run: node js/check_merge_parity.mjs
-      - run: cargo build -p pass-core-ffi --release
+      - run: cargo build -p pass-core-ffi --release --locked
       - run: ../../scripts/check_domain_ffi.sh
 
   macos:
@@ -83,7 +85,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-26]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -114,7 +116,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --manifest-path apps/pass-web/Cargo.toml
+      - run: cargo test --manifest-path apps/pass-web/Cargo.toml --locked
 
   quality-gates:
     runs-on: ubuntu-latest

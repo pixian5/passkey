@@ -65,6 +65,22 @@ globalThis.chrome = {
 await import(`../../extension_chrome_web/extension-bridge.js?test=${Date.now()}-${Math.random()}`);
 const invoke = globalThis.__PASS_EXTENSION_INVOKE__;
 
+test("管理页旧版本保存被拒绝，账号字段与文件夹一次提交", async () => {
+  const account = await invoke("create_account", { input: { sites: ["stale.invalid"], username: "before" } });
+  const first = await invoke("get_app_state");
+  await invoke("update_account", {
+    id: account.recordId, input: { sites: ["stale.invalid"], username: "new", note: "new" },
+    folderIds: [], expectedRevision: first.businessRevision,
+  });
+  await assert.rejects(() => invoke("update_account", {
+    id: account.recordId, input: { sites: ["stale.invalid"], username: "stale" },
+    folderIds: [], expectedRevision: first.businessRevision,
+  }), /LOCAL_CHANGED/);
+  const after = await invoke("get_app_state");
+  assert.equal(after.activeAccounts.find((item) => item.recordId === account.recordId).username, "new");
+  assert.equal(after.businessRevision, first.businessRevision + 1);
+});
+
 test("批量删除/恢复/清空返回数字 count", async () => {
   const a = await invoke("create_account", { input: { sites: ["a.example"], username: "a", password: "p" } });
   const b = await invoke("create_account", { input: { sites: ["b.example"], username: "b", password: "p" } });

@@ -1,8 +1,6 @@
 //! Small encrypted-file layer for local Tauri state.
 //!
-//! The local key is deliberately independent from the optional app-lock
-//! password, mirroring PassMac's encrypted SQLite collection storage. App lock
-//! can still add a second layer for sync secrets while a session is locked.
+//! 启用主密码后，随机数据密钥仅保存在主密码包装和解锁会话中。
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -15,7 +13,7 @@ use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
 
-const KEY_FILE: &str = "pass-local-vault-key-v1";
+pub const KEY_FILE: &str = "pass-local-vault-key-v1";
 const PREFIX: &str = "pass.local.encrypted.v1:";
 
 fn set_private_permissions(path: &Path, directory: bool) {
@@ -35,7 +33,7 @@ fn ensure_data_dir(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "本地文件没有父目录".to_string())?;
@@ -64,8 +62,35 @@ fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_or_create_key(data_dir: &Path) -> Result<[u8; 32], String> {
+pub(crate) fn load_or_create_key(data_dir: &Path) -> Result<[u8; 32], String> {
     ensure_data_dir(data_dir)?;
+    if let Some(key) = crate::vault_key::cached(data_dir) {
+        return Ok(key);
+    }
+    let record_path = data_dir.join("app_lock.json");
+    if record_path.exists() {
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record_path).map_err(|e| e.to_string())?)
+                .map_err(|_| "锁配置损坏，拒绝创建或读取裸数据密钥")?;
+        if record
+            .get("wrappedVaultKey")
+            .is_some_and(|value| !value.is_null())
+        {
+            return Err("应用已锁定，需要主密码解锁整份保险库".into());
+        }
+        if record.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+            if let Some(encoded) = record
+                .get("unprotectedVaultKey")
+                .and_then(serde_json::Value::as_str)
+            {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|_| "关闭锁的数据密钥无效")?;
+                return <[u8; 32]>::try_from(bytes.as_slice())
+                    .map_err(|_| "关闭锁的数据密钥长度无效".into());
+            }
+        }
+    }
     let path = data_dir.join(KEY_FILE);
     if path.exists() {
         let raw = fs::read(&path).map_err(|e| format!("读取本地加密密钥失败: {e}"))?;
@@ -78,6 +103,20 @@ fn load_or_create_key(data_dir: &Path) -> Result<[u8; 32], String> {
         return Ok(key);
     }
 
+    if data_dir.join("pass-tauri.db").is_file() {
+        let conn = rusqlite::Connection::open(data_dir.join("pass-tauri.db"))
+            .map_err(|e| e.to_string())?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv WHERE value LIKE 'pass.local.encrypted.v1:%')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(true);
+        if exists {
+            return Err("保险库数据密钥丢失，拒绝生成新密钥覆盖恢复依据".into());
+        }
+    }
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
     write_private_atomically(&path, &key)?;

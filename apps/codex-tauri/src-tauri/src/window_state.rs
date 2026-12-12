@@ -10,6 +10,7 @@ const STATE_FILE: &str = "window_state.json";
 const STATE_SCOPE: &str = "pass.tauri.window_state.v1";
 const MIN_VISIBLE_EDGE: i32 = 80;
 const MAX_DIMENSION: u32 = 16_384;
+#[cfg(target_os = "macos")]
 const FULL_WIDTH_TOLERANCE_PX: u32 = 96;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 mod app_lock;
 mod durable_fs;
 mod exchange;
+mod instance_guard;
 mod local_snapshots;
 mod local_vault;
 mod mutation_journal;
@@ -9,6 +10,7 @@ mod provision;
 mod provision_settings;
 mod sync;
 mod ui_prefs;
+mod vault_key;
 mod window_state;
 
 use chrono::{Local, Utc};
@@ -430,11 +432,16 @@ fn create_account(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     input: AccountInput,
+    expected_revision: Option<i64>,
 ) -> Result<PasswordAccount, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
 
     let conn = open_db(&app)?;
+    let write =
+        rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("开始账号保存事务失败: {e}"))?;
+    check_editor_revision(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut folders = load_folders(&conn)?;
     let mut all_order = load_all_regular_order(&conn)?;
@@ -509,6 +516,7 @@ fn create_account(
     }
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write.commit().map_err(|e| format!("提交账号失败: {e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(created)
 }
@@ -519,17 +527,27 @@ fn update_account(
     state: tauri::State<AppLockState>,
     id: String,
     input: AccountInput,
+    folder_ids: Option<Vec<String>>,
+    expected_revision: Option<i64>,
 ) -> Result<(), String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
 
     let conn = open_db(&app)?;
+    let write =
+        rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("开始账号保存事务失败: {e}"))?;
+    check_editor_revision(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut folders = load_folders(&conn)?;
     let mut all_order = load_all_regular_order(&conn)?;
     let device_name = load_device_name(&conn)?;
     let now = now_ms();
     let sites = normalize_sites(input.sites);
+    let requested_folders = folder_ids
+        .as_ref()
+        .map(|ids| canonical_active_folder_ids(&folders, ids))
+        .transpose()?;
     if sites.is_empty() {
         return Err("至少填写一个站点".into());
     }
@@ -570,6 +588,23 @@ fn update_account(
             item.sites = sites.clone();
             item.canonical_site = sites[0].clone();
             let previous_folder_ids = item.folder_ids.clone();
+            if let Some(ids) = &requested_folders {
+                item.folder_ids = ids.clone();
+                item.folder_id = ids.first().cloned();
+                for folder in &previous_folder_ids {
+                    if !ids.iter().any(|id| id.eq_ignore_ascii_case(folder)) {
+                        mark_folder_membership_mutation(item, folder, true, now, &device_name);
+                    }
+                }
+                for folder in ids {
+                    if !previous_folder_ids
+                        .iter()
+                        .any(|id| id.eq_ignore_ascii_case(folder))
+                    {
+                        mark_folder_membership_mutation(item, folder, false, now, &device_name);
+                    }
+                }
+            }
             apply_automatic_folder_rules(item, &folders);
             added_folder_ids = item
                 .folder_ids
@@ -596,6 +631,7 @@ fn update_account(
     }
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write.commit().map_err(|e| format!("提交账号失败: {e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(())
 }
@@ -621,7 +657,7 @@ fn soft_delete_account(
     if let Some(item) = accounts.iter_mut().find(|a| account_matches_id(a, &id)) {
         let _ = soft_delete_account_mutation(item, now, &device_name);
     }
-    save_accounts(&conn, &accounts)?;
+    save_collections_atomic(&conn, Some(&accounts), None, None, None, None)?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(())
 }
@@ -864,7 +900,7 @@ fn set_accounts_pinned(
             }
         }
     }
-    save_accounts(&conn, &accounts)?;
+    save_collections_atomic(&conn, Some(&accounts), None, None, None, None)?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(true)
 }
@@ -3187,6 +3223,18 @@ fn save_account_folder_order_atomic(
 
 const KEY_BUSINESS_REVISION: &str = "business_revision_v1";
 
+fn check_editor_revision(conn: &Connection, expected: Option<i64>) -> Result<(), String> {
+    if let Some(expected) = expected {
+        let actual = read_business_revision(conn)?;
+        if expected < 0 || actual != expected {
+            return Err(format!(
+                "LOCAL_CHANGED: 记录已被修改（期望 {expected}，实际 {actual}），当前输入已保留，请关闭后重新打开"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn read_business_revision(conn: &Connection) -> Result<i64, String> {
     match read_kv(conn, KEY_BUSINESS_REVISION)? {
         Some(raw) => raw
@@ -3229,16 +3277,49 @@ fn save_collections_atomic_with_guard(
     passkeys: Option<&[Passkey]>,
     expected_revision: Option<i64>,
 ) -> Result<(), String> {
-    let tx = conn
-        .unchecked_transaction()
+    // 可在账号外层事务内组合字段和文件夹，也支持原有单独保存。
+    if !conn.is_autocommit() {
+        return write_collections(
+            conn,
+            accounts,
+            folders,
+            all_order,
+            folder_order,
+            passkeys,
+            expected_revision,
+        );
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("开始多集合写入事务失败: {e}"))?;
+    write_collections(
+        &tx,
+        accounts,
+        folders,
+        all_order,
+        folder_order,
+        passkeys,
+        expected_revision,
+    )?;
+    tx.commit()
+        .map_err(|e| format!("提交多集合写入事务失败: {e}"))
+}
+
+fn write_collections(
+    conn: &Connection,
+    accounts: Option<&[PasswordAccount]>,
+    folders: Option<&[Folder]>,
+    all_order: Option<&AllRegularOrder>,
+    folder_order: Option<&FolderOrder>,
+    passkeys: Option<&[Passkey]>,
+    expected_revision: Option<i64>,
+) -> Result<(), String> {
     let changes_business = accounts.is_some()
         || folders.is_some()
         || all_order.is_some()
         || folder_order.is_some()
         || passkeys.is_some();
     if changes_business {
-        let current_rev = read_business_revision(&tx)?;
+        let current_rev = read_business_revision(conn)?;
         if let Some(expected) = expected_revision {
             if current_rev != expected {
                 return Err(format!(
@@ -3246,25 +3327,24 @@ fn save_collections_atomic_with_guard(
                 ));
             }
         }
-        write_business_revision(&tx, current_rev + 1)?;
+        write_business_revision(conn, current_rev + 1)?;
     }
     if let Some(accounts) = accounts {
-        save_accounts(&tx, accounts)?;
+        save_accounts(conn, accounts)?;
     }
     if let Some(folders) = folders {
-        save_folders(&tx, folders)?;
+        save_folders(conn, folders)?;
     }
     if let Some(all_order) = all_order {
-        save_all_regular_order(&tx, all_order)?;
+        save_all_regular_order(conn, all_order)?;
     }
     if let Some(folder_order) = folder_order {
-        save_folder_order(&tx, folder_order)?;
+        save_folder_order(conn, folder_order)?;
     }
     if let Some(passkeys) = passkeys {
-        save_passkeys(&tx, passkeys)?;
+        save_passkeys(conn, passkeys)?;
     }
-    tx.commit()
-        .map_err(|e| format!("提交多集合写入事务失败: {e}"))
+    Ok(())
 }
 
 fn read_kv(conn: &Connection, key: &str) -> Result<Option<String>, String> {
@@ -3317,6 +3397,9 @@ fn write_kv(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
 }
 
 fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("PASS_DESKTOP_DATA_DIR") {
+        return Ok(PathBuf::from(path));
+    }
     app.path()
         .app_local_data_dir()
         .map_err(|e| format!("解析应用数据目录失败: {e}"))
@@ -3531,7 +3614,7 @@ fn reorder_folders(
     folder_order.folder_ids = order;
     folder_order.updated_at_ms = now_ms();
     folder_order.updated_device_name = load_device_name(&conn)?;
-    save_folder_order(&conn, &folder_order)
+    save_collections_atomic(&conn, None, None, None, Some(&folder_order), None)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -3574,7 +3657,7 @@ fn toggle_account_pin(
             break;
         }
     }
-    save_accounts(&conn, &accounts)?;
+    save_collections_atomic(&conn, Some(&accounts), None, None, None, None)?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     accounts
         .into_iter()
@@ -3747,7 +3830,7 @@ fn reorder_accounts(
         }
     }
     if changed {
-        save_accounts(&conn, &accounts)?;
+        save_collections_atomic(&conn, Some(&accounts), None, None, None, None)?;
     }
     Ok(())
 }
@@ -3834,7 +3917,7 @@ fn rename_folder(
     target.name = trimmed.to_string();
     target.updated_at_ms = now_ms();
     let renamed = target.clone();
-    save_folders(&conn, &folders)?;
+    save_collections_atomic(&conn, None, Some(&folders), None, None, None)?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(renamed)
 }
@@ -4234,10 +4317,40 @@ fn deduplicate_folder(
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--restore-protection-backup") {
+        let args: Vec<_> = std::env::args_os().collect();
+        if args.len() != 4 {
+            eprintln!("用法: PassDesktop --restore-protection-backup 备份文件 新目录，主密码从标准输入读取");
+            std::process::exit(2);
+        }
+        let mut password = zeroize::Zeroizing::new(String::new());
+        std::io::stdin()
+            .read_line(&mut password)
+            .expect("读取恢复主密码失败");
+        let password = password.trim_end_matches(['\r', '\n']);
+        match app_lock::restore_protection_backup(
+            std::path::Path::new(&args[2]),
+            std::path::Path::new(&args[3]),
+            password,
+        ) {
+            Ok(()) => {
+                println!("PROTECTION_BACKUP_RESTORE_OK");
+                return;
+            }
+            Err(error) => {
+                eprintln!("恢复失败: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     tauri::Builder::default()
         .manage(AppLockState::default())
         .manage(SyncInFlightState::default())
         .setup(|app| {
+            let dir = app_data_dir(app.handle()).map_err(std::io::Error::other)?;
+            let guard =
+                instance_guard::InstanceGuard::acquire(&dir).map_err(std::io::Error::other)?;
+            app.manage(guard);
             // 启动即打印版本，便于从日志确认客户端实际运行的版本。
             println!("[Pass v{}] tauri setup", app.package_info().version);
             if let Some(window) = app.get_webview_window("main") {
@@ -4723,5 +4836,26 @@ mod tests {
         assert_eq!(read_business_revision(&conn).unwrap(), 2);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn editor_revision_is_checked_under_the_outer_write_transaction() {
+        let dir = std::env::temp_dir().join(format!("pass-editor-cas-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let conn = journal_test_connection(&dir);
+        let transaction =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+        check_editor_revision(&conn, Some(0)).unwrap();
+        let accounts = vec![test_account("one", "cas.invalid", "new", 100)];
+        save_collections_atomic(&conn, Some(&accounts), None, None, None, None).unwrap();
+        transaction.commit().unwrap();
+        assert!(check_editor_revision(&conn, Some(0))
+            .unwrap_err()
+            .contains("LOCAL_CHANGED"));
+        assert_eq!(load_accounts(&conn).unwrap()[0].username, "new");
+        assert_eq!(read_business_revision(&conn).unwrap(), 1);
+        drop(conn);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

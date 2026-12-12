@@ -189,7 +189,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
     };
   };
 
-  const defaultStore = () => ({ data: emptyData(), undo: [], redo: [], snapshots: [] });
+  const defaultStore = () => ({ data: emptyData(), revision: 0, undo: [], redo: [], snapshots: [] });
   const bytesToBinary = (bytes) => {
     let binary = "";
     const chunkSize = 0x8000;
@@ -241,20 +241,20 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       if (raw?.data) {
         const store = {
           data: normalizeData(raw.data),
+          revision: Number(raw.revision) || 0,
           undo: Array.isArray(raw.undo) ? raw.undo : [],
           redo: Array.isArray(raw.redo) ? raw.redo : [],
           snapshots: Array.isArray(raw.snapshots) ? raw.snapshots : [],
         };
-        await syncWebBridgeData(store.data);
         return store;
       }
       const store = defaultStore();
-      await syncWebBridgeData(store.data);
       return store;
     })();
     return storePromise;
   };
   const persist = async (store) => {
+    store.revision = (Number(store.revision) || 0) + 1;
     const snapshot = clone(store);
     await chrome.storage.local.set({ [STORAGE_KEY]: await encryptStore(snapshot) });
     await syncWebBridgeData(snapshot.data);
@@ -321,7 +321,9 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       if (message?.type !== "PASS_WEB_BRIDGE_DATA_CHANGED") return false;
       const run = serialized(async () => {
         const store = await loadStore();
-        store.data = normalizeData(message.payload || {});
+        const next = normalizeData(message.payload || {});
+        if (JSON.stringify(store.data) === JSON.stringify(next)) return;
+        store.data = next;
         await persist(store);
       });
       run.then(() => sendResponse({ ok: true })).catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
@@ -331,13 +333,25 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
 
   let mutationChain = Promise.resolve();
   const serialized = (callback) => {
-    const run = mutationChain.then(callback);
+    const run = mutationChain.then(async () => {
+      const execute = async () => {
+        // 每次在跨页面互斥锁内读取最新密文，不能沿用另一个页面写入前的缓存。
+        storePromise = null;
+        return callback();
+      };
+      return globalThis.navigator?.locks
+        ? navigator.locks.request("pass.workspace.write.v1", execute)
+        : execute();
+    });
     mutationChain = run.catch(() => {});
     return run;
   };
-  const mutate = (title, callback) => {
+  const mutate = (title, callback, expectedRevision = null) => {
     const run = serialized(async () => {
       const store = await loadStore();
+      if (expectedRevision != null && expectedRevision !== store.revision) {
+        throw new Error("LOCAL_CHANGED: 记录已被其他页面修改，当前输入已保留，请关闭后重新打开");
+      }
       const before = clone(store.data);
       const result = await callback(store.data);
       const aliasResult = syncAliasGroups(store.data.accounts, syncMergeHelpers, {
@@ -679,6 +693,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
   };
 
   const invokeCommand = async (command, args = {}) => {
+    storePromise = null;
     const lock = await refreshLock();
     if (lock.enabled && lock.locked && !lockExemptCommands.has(command)) {
       throw new Error("应用已锁定，请先解锁");
@@ -697,6 +712,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
           deletedAccounts: clone(data.accounts.filter((account) => account.isDeleted && !account.isPermanentlyDeleted)),
           folders: clone(orderedFolders), passkeys: clone(data.passkeys),
           allRegularAccountIds: clone(data.allRegularAccountIds), deviceName: data.deviceName || "",
+          businessRevision: Number(store.revision) || 0,
         };
       }
       case "get_ui_prefs": return getPrefs();
@@ -737,7 +753,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       case "redo_last_operation": return serialized(async () => { const current = await loadStore(); const entry = current.redo.pop(); if (!entry) throw new Error("没有可重做的本地操作"); current.data = normalizeData(clone(entry.after)); current.undo.push(entry); await persist(current); return { message: `已重做：${entry.title}` }; });
       case "create_account": {
         const input = args.input || {};
-        return mutate("新建账号", (data) => { const requestedFolderIds = input.folderIds || []; const account = normalizeAccount({ ...input, folderIds: [], recordId: id("account"), createdAtMs: now(), updatedAtMs: now(), isDeleted: false }); data.accounts.push(account); data.allRegularAccountIds = addToTop(data.allRegularAccountIds, account.recordId); touchAllRegularOrder(data); setMembership(data, account, requestedFolderIds); return clone(account); });
+        return mutate("新建账号", (data) => { const requestedFolderIds = input.folderIds || []; const account = normalizeAccount({ ...input, folderIds: [], recordId: id("account"), createdAtMs: now(), updatedAtMs: now(), isDeleted: false }); data.accounts.push(account); data.allRegularAccountIds = addToTop(data.allRegularAccountIds, account.recordId); touchAllRegularOrder(data); setMembership(data, account, requestedFolderIds); return clone(account); }, args.expectedRevision);
       }
       case "update_account": return mutate("编辑账号", (data) => {
         const account = findAccount(data, args.id);
@@ -759,8 +775,9 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
         for (const site of sites) account.siteAliasStates[site.toLowerCase()] = { isDeleted: false, updatedAtMs, deviceName };
         account.updatedAtMs = Math.max(Number(account.updatedAtMs) || 0, updatedAtMs);
         account.lastOperatedDeviceName = deviceName;
+        if (args.folderIds) setMembership(data, account, args.folderIds);
         return clone(account);
-      });
+      }, args.expectedRevision);
       case "set_account_folders": return mutate("修改账号文件夹", (data) => { const account = findAccount(data, args.id); if (!account) throw new Error("账号不存在"); setMembership(data, account, args.folderIds || []); account.updatedAtMs = now(); return true; });
       case "set_accounts_folders": return mutate("批量修改账号文件夹", (data) => { const accounts = unique(args.accountIds || []).map((accountId) => findAccount(data, accountId)); if (accounts.some((account) => !account)) throw new Error("包含不存在的账号"); for (const account of accounts) if (!account.isDeleted && !account.isPermanentlyDeleted) setMembership(data, account, args.folderIds || []); return true; });
       case "create_folder": return mutate("新建文件夹", (data) => { const name = text(args.name); if (!name) throw new Error("文件夹名不能为空"); const updatedAtMs = now(); const folder = normalizeFolder({ id: id("folder"), name, createdAtMs: updatedAtMs, updatedAtMs }); data.folders.push(folder); data.folderOrderIds.push(folder.id); data.folderOrderUpdatedAtMs = updatedAtMs; data.folderOrderUpdatedDeviceName = data.deviceName || "Chrome"; return clone(folder); });

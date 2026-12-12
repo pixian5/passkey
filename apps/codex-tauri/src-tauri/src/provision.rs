@@ -379,38 +379,43 @@ fn make_temp_ssh(data_dir: &Path, cred: &SshCredential) -> Result<TempSsh, Strin
         key = Some(path);
     }
 
-    let mut askpass = None;
-    let mut password_file = None;
+    let (askpass, password_file);
     if cred.auth_mode == "password" || !cred.private_key_passphrase.trim().is_empty() {
-        let secret = if cred.auth_mode == "password" {
-            cred.secret.as_str()
-        } else {
-            cred.private_key_passphrase.as_str()
-        };
-        let value_path = dir.join("askpass-value");
-        fs::write(&value_path, secret).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&value_path, fs::Permissions::from_mode(0o600));
-        }
-        let script_path = dir.join("askpass.sh");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::write(
-                &script_path,
-                "#!/bin/sh\n/bin/cat \"$PASS_TAURI_SSH_PASSWORD_FILE\"\n",
-            )
-            .map_err(|e| e.to_string())?;
-            let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
-        }
         #[cfg(not(unix))]
         {
             return Err("当前平台暂不支持密码式 SSH 创建服务，请使用私钥".into());
         }
-        askpass = Some(script_path);
-        password_file = Some(value_path);
+        #[cfg(unix)]
+        {
+            let secret = if cred.auth_mode == "password" {
+                cred.secret.as_str()
+            } else {
+                cred.private_key_passphrase.as_str()
+            };
+            let value_path = dir.join("askpass-value");
+            fs::write(&value_path, secret).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&value_path, fs::Permissions::from_mode(0o600));
+            }
+            let script_path = dir.join("askpass.sh");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::write(
+                    &script_path,
+                    "#!/bin/sh\n/bin/cat \"$PASS_TAURI_SSH_PASSWORD_FILE\"\n",
+                )
+                .map_err(|e| e.to_string())?;
+                let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
+            }
+            askpass = Some(script_path);
+            password_file = Some(value_path);
+        }
+    } else {
+        askpass = None;
+        password_file = None;
     }
 
     Ok(TempSsh {

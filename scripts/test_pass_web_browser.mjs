@@ -32,6 +32,29 @@ try {
     await editor.locator("#note").fill(note);
     await editor.locator("#btn-save-account").click();
     await editor.waitFor({ state: "hidden" });
+    // 两个浏览器会话打开同一旧表单，第二次保存必须保留输入并明确冲突。
+    const context = await browser.newContext();
+    const stalePage = await context.newPage();
+    await stalePage.goto("http://127.0.0.1:" + port + "/");
+    await stalePage.locator("#accountRows .row-title").click();
+    await stalePage.locator("#note").fill("synthetic-stale-input");
+    await row.locator(".row-title").click();
+    await editor.locator("#note").fill("synthetic-current");
+    await page.locator("#btn-save-account").click();
+    await editor.waitFor({ state: "hidden" });
+    const rejected = stalePage.waitForResponse((response) => response.url().endsWith("/api/invoke/update_account"));
+    await stalePage.locator("#btn-save-account").click();
+    assert.equal((await rejected).status(), 400);
+    await stalePage.getByText(/LOCAL_CHANGED/).waitFor();
+    assert.equal(await stalePage.locator("#note").inputValue(), "synthetic-stale-input");
+    assert.ok(await stalePage.locator("#editModal").isVisible());
+    await context.close();
+    await row.locator(".row-title").click();
+    assert.equal(await editor.locator("#note").inputValue(), "synthetic-current");
+    await editor.locator("#note").fill(note);
+    await page.locator("#btn-save-account").click();
+    await editor.waitFor({ state: "hidden" });
+    console.log("PASS_WEB_STALE_EDITOR_OK");
   }
 
   // 各阶段使用新的浏览器进程，从服务端重新读取这条记录。
