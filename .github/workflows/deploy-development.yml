@@ -1,0 +1,40 @@
+name: Deploy Development Server
+
+on:
+  workflow_run:
+    workflows: [Pass CI]
+    branches: [master]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: passkey-development-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ vars.PASS_DEV_DEPLOY_ENABLED == 'true' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 部署已通过检查的提交
+        env:
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          DEPLOY_HOST: ${{ secrets.PASS_DEV_SERVER_HOST }}
+          DEPLOY_USER: ${{ secrets.PASS_DEV_SERVER_USER }}
+          DEPLOY_KEY: ${{ secrets.PASS_DEV_SERVER_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.PASS_DEV_SERVER_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/passkey-deploy-ssh"
+          printf '%s\n' "$DEPLOY_KEY" >"$RUNNER_TEMP/passkey-deploy-ssh/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" >"$RUNNER_TEMP/passkey-deploy-ssh/known_hosts"
+          trap 'rm -rf "$RUNNER_TEMP/passkey-deploy-ssh"' EXIT
+          ssh -i "$RUNNER_TEMP/passkey-deploy-ssh/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/passkey-deploy-ssh/known_hosts" \
+            "$DEPLOY_USER@$DEPLOY_HOST" "deploy $DEPLOY_SHA"

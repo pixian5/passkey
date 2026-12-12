@@ -1,29 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 DB_PATH="${PASS_SYNC_DB_PATH:-/var/lib/pass-sync/pass_sync.sqlite3}"
 BACKUP_ROOT="${PASS_SYNC_BACKUP_DIR:-/var/lib/pass-sync/backups}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 DEST="${BACKUP_ROOT}/${STAMP}"
 
-mkdir -p "${DEST}"
-if command -v sqlite3 >/dev/null 2>&1; then
-  # 在线备份保持 SQLite 一致性，不直接复制正在写入的主库。
-  sqlite3 "${DB_PATH}" ".backup '${DEST}/pass_sync.sqlite3'"
-else
-  cp -a "${DB_PATH}" "${DEST}/pass_sync.sqlite3"
-  [ -e "${DB_PATH}-wal" ] && cp -a "${DB_PATH}-wal" "${DEST}/" || true
-  [ -e "${DB_PATH}-shm" ] && cp -a "${DB_PATH}-shm" "${DEST}/" || true
-fi
-
-python3 - "${DEST}/pass_sync.sqlite3" <<'PY'
+install -d -m 0700 "${DEST}"
+python3 - "${DB_PATH}" "${DEST}/pass_sync.sqlite3" <<'PY'
+import contextlib
+import os
 import sqlite3
 import sys
-path = sys.argv[1]
-with sqlite3.connect(path) as connection:
-    result = connection.execute("PRAGMA integrity_check;").fetchone()[0]
+
+# 标准库在线备份包含已提交的 WAL，缺少 sqlite3 命令也不能退回文件复制。
+source_path, destination = sys.argv[1:]
+if not os.path.isfile(source_path):
+    raise SystemExit("backup source database does not exist")
+with contextlib.closing(sqlite3.connect(source_path)) as source:
+    with contextlib.closing(sqlite3.connect(destination)) as backup:
+        source.backup(backup)
+        result = backup.execute("PRAGMA integrity_check;").fetchone()[0]
 if result != "ok":
     raise SystemExit(f"backup integrity check failed: {result}")
+os.chmod(destination, 0o600)
 print(f"backup integrity: {result}")
 PY
 
