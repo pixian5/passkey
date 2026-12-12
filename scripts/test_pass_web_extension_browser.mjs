@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -41,6 +41,13 @@ async function merge(page) {
 async function syncWeb(mode = "merge") {
   const result = await web("sync_now_mode", { mode, forceOutboxRetry: true });
   assert.equal(result.report.ok, true);
+}
+async function syncRequest(route, method = "GET") {
+  const response = await fetch(syncUrl + route, {
+    method, headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(5000),
+  });
+  assert.ok(response.ok, "同步测试控制请求失败");
+  return response.json();
 }
 async function only(page) {
   const state = await ext(page, "get_app_state");
@@ -123,6 +130,96 @@ try {
   assert.equal((await only(reopened)).password, "synthetic-extension");
   assert.deepEqual(errors, []);
   console.log("PASS_EXTENSION_WORKER_RESTART_OK");
+
+  // 服务暂时不可用时保留本地编辑，恢复后完成真正的网络交换。
+  await syncRequest("/__test/fault/offline", "POST");
+  const beforeOffline = await only(reopened);
+  await ext(reopened, "update_account", {
+    id: beforeOffline.recordId, input: { ...beforeOffline, note: "offline-edit" },
+  });
+  const offline = await ext(reopened, "sync_now_mode", { mode: "merge", forceOutboxRetry: true });
+  assert.equal(offline.report.ok, false);
+  assert.equal((await only(reopened)).note, "offline-edit");
+  await syncRequest("/__test/fault/clear", "POST");
+  await merge(reopened);
+  await syncWeb();
+  assert.equal((await web("get_app_state")).activeAccounts[0].note, "offline-edit");
+  console.log("PASS_EXTENSION_OFFLINE_RECOVERY_OK");
+
+  // 成功写入后的回执丢失应由回读确认，重复同步不产生重复服务器版本。
+  const versionsBefore = (await syncRequest("/v2/sync/versions")).versions.length;
+  const beforeLost = await only(reopened);
+  await ext(reopened, "update_account", {
+    id: beforeLost.recordId, input: { ...beforeLost, note: "lost-receipt-edit" },
+  });
+  await syncRequest("/__test/fault/drop-write", "POST");
+  await merge(reopened);
+  assert.equal((await syncRequest("/__test/status")).lostReceipts, 1);
+  await merge(reopened);
+  assert.equal((await syncRequest("/v2/sync/versions")).versions.length, versionsBefore + 1);
+  await syncWeb();
+  assert.equal((await web("get_app_state")).activeAccounts[0].note, "lost-receipt-edit");
+  console.log("PASS_EXTENSION_LOST_RECEIPT_OK");
+
+  // 有明确字段时间的空值必须覆盖旧值，不能在合并时被非空启发式复活。
+  const beforeClear = await only(reopened);
+  await ext(reopened, "update_account", {
+    id: beforeClear.recordId, input: { ...beforeClear, password: "", note: "" },
+  });
+  await merge(reopened);
+  await syncWeb();
+  await merge(reopened);
+  for (const account of [await only(reopened), (await web("get_app_state")).activeAccounts[0]]) {
+    assert.equal(account.password, "");
+    assert.equal(account.note, "");
+  }
+  console.log("PASS_EXTENSION_CLEAR_FIELDS_OK");
+
+  const folderA = await ext(reopened, "create_folder", { name: "合成文件夹甲" });
+  const folderB = await ext(reopened, "create_folder", { name: "合成文件夹乙" });
+  await ext(reopened, "set_account_folders", { id: created.recordId, folderIds: [folderA.id, folderB.id] });
+  await merge(reopened);
+  await syncWeb();
+  await web("set_account_folders", { id: created.recordId, folderIds: [folderB.id] });
+  await syncWeb();
+  await merge(reopened);
+  await syncWeb();
+  for (const account of [await only(reopened), (await web("get_app_state")).activeAccounts[0]]) {
+    assert.deepEqual(account.folderIds, [folderB.id]);
+    assert.ok(account.folderMemberships.some((item) => item.folderId === folderA.id && item.isDeleted));
+  }
+  const another = await ext(reopened, "create_account", {
+    input: { sites: ["order-sync.invalid"], username: "order-user", password: "synthetic-order" },
+  });
+  await ext(reopened, "reorder_accounts", { scopeId: "all", orderedIds: [created.recordId, another.recordId] });
+  await ext(reopened, "reorder_folders", { orderedIds: [folderB.id, folderA.id] });
+  await merge(reopened);
+  await syncWeb();
+  await merge(reopened);
+  for (const state of [await ext(reopened, "get_app_state"), await web("get_app_state")]) {
+    assert.deepEqual(state.allRegularAccountIds, [created.recordId, another.recordId]);
+  }
+  const folderOrder = (await ext(reopened, "get_app_state")).folders
+    .filter((item) => item.id === folderA.id || item.id === folderB.id).map((item) => item.id);
+  assert.deepEqual(folderOrder, [folderB.id, folderA.id]);
+  console.log("PASS_EXTENSION_MEMBERSHIP_ORDER_OK");
+
+  // 先提供旧密钥，再切换当前密钥；另一端通过旧密钥读入后也改用新密钥。
+  const newKey = randomBytes(32).toString("base64url");
+  await ext(reopened, "set_ui_prefs", { prefs: { previousEncryptionKey: key } });
+  await ext(reopened, "set_sync_settings", { settings: { ...settings, encryptionKey: newKey } });
+  await merge(reopened);
+  const newKeyId = "k1-" + createHash("sha256").update(Buffer.from(newKey, "base64url")).digest("hex").slice(0, 16);
+  assert.equal((await syncRequest("/v2/sync/state")).keyId, newKeyId);
+  await web("set_ui_prefs", { prefs: { previousEncryptionKey: key } });
+  await web("set_sync_settings", { settings: { ...settings, encryptionKey: newKey } });
+  await syncWeb();
+  await merge(reopened);
+  const rotated = (await web("get_app_state")).activeAccounts.find((item) => item.recordId === another.recordId);
+  assert.equal(rotated.password, "synthetic-order");
+  assert.equal((await syncRequest("/v2/sync/state")).keyId, newKeyId);
+  assert.deepEqual(errors, []);
+  console.log("PASS_EXTENSION_KEY_ROTATION_OK");
 } finally {
   await context.close();
   await rm(profile, { recursive: true, force: true });

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -20,6 +21,10 @@ from pass_sync_server import AppConfig, PassSyncHTTPServer, SyncRequestHandler
 
 class ConcurrentHandler(SyncRequestHandler):
     def do_GET(self) -> None:
+        if self.path == "/v2/sync/state" and self.server.test_fault == "offline":
+            self.close_connection = True
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "TEST_OFFLINE"})
+            return
         if self.path == "/__test/status":
             self.server.resolve_scope(self.headers.get("Authorization"))
             with self.server.race_lock:
@@ -28,12 +33,23 @@ class ConcurrentHandler(SyncRequestHandler):
                     "ifMatch": list(self.server.race_headers),
                     "writes": list(self.server.race_writes),
                     "timedOut": self.server.race_timed_out,
+                    "lostReceipts": self.server.lost_receipts,
                 }
             self._send_json(HTTPStatus.OK, result)
             return
         super().do_GET()
 
     def do_POST(self) -> None:
+        if self.path.startswith("/__test/fault/"):
+            self.server.resolve_scope(self.headers.get("Authorization"))
+            fault = self.path.removeprefix("/__test/fault/")
+            if fault not in {"clear", "offline", "drop-write"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "INVALID_TEST_FAULT"})
+                return
+            with self.server.race_lock:
+                self.server.test_fault = fault
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
         if self.path == "/__test/arm":
             self.server.resolve_scope(self.headers.get("Authorization"))
             with self.server.race_lock:
@@ -49,6 +65,10 @@ class ConcurrentHandler(SyncRequestHandler):
         self.race_ticket = None
         barrier = None
         if self.path == "/v2/sync/state":
+            if self.server.test_fault == "offline":
+                self.close_connection = True
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "TEST_OFFLINE"})
+                return
             with self.server.race_lock:
                 if self.server.race_barrier is not None:
                     self.race_ticket = len(self.server.race_headers) + 1
@@ -65,6 +85,20 @@ class ConcurrentHandler(SyncRequestHandler):
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "TEST_CONCURRENT_WRITE_TIMEOUT"})
                     return
         super().do_PUT()
+
+    def _send_json(self, status: HTTPStatus, payload: dict, **kwargs) -> None:
+        if self.command == "PUT" and status == HTTPStatus.OK and payload.get("committed"):
+            with self.server.race_lock:
+                drop_receipt = self.server.test_fault == "drop-write"
+                if drop_receipt:
+                    self.server.test_fault = "clear"
+                    self.server.lost_receipts += 1
+            if drop_receipt:
+                # 数据库已提交，主动断开连接模拟响应丢失，随后回读仍能看到提交。
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+        super()._send_json(status, payload, **kwargs)
 
     def send_response(self, code: int, message: str | None = None) -> None:
         if self.command == "PUT" and getattr(self, "race_ticket", None) is not None:
@@ -101,6 +135,8 @@ def main() -> int:
         server.race_headers = []
         server.race_writes = []
         server.race_timed_out = False
+        server.test_fault = "clear"
+        server.lost_receipts = 0
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         sync_port = server.server_address[1]
@@ -152,7 +188,7 @@ def main() -> int:
             ["node", str(ROOT / "scripts/test_pass_web_extension_browser.mjs")],
             env={**environment, "PASS_WEB_SYNC_TEST_TOKEN": extension_token,
                  "PASS_WEB_EXTENSION_PORT": str(extension_port)},
-            check=True, timeout=120,
+            check=True, timeout=180,
         )
         print("PASS_WEB_DUAL_SYNC_OK", flush=True)
         return 0
