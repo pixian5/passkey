@@ -260,6 +260,8 @@ struct Vault {
     /// in memory while pulling/pushing, but must never write the vault file
     /// until the owning thread has performed its final compare-and-swap.
     defer_persist: bool,
+    /// 本地命令期间以业务集合为版本依据，设置保存不使账号表单失效。
+    revision_basis: Option<(i64, SyncPayload)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -831,6 +833,7 @@ impl Vault {
                 last_activity_ms: now_ms(),
                 persist_enabled: true,
                 defer_persist: false,
+                revision_basis: None,
             });
         }
         let key = load_or_create_raw_key(&dir)?;
@@ -849,6 +852,7 @@ impl Vault {
             last_activity_ms: now_ms(),
             persist_enabled: true,
             defer_persist: false,
+            revision_basis: None,
         };
         ensure_fixed_folder(&mut vault.data);
         normalize_order_state(&mut vault.data);
@@ -872,7 +876,10 @@ impl Vault {
                 ));
             }
         }
-        self.data.business_revision += 1;
+        self.data.business_revision = match &self.revision_basis {
+            Some((revision, payload)) => revision + i64::from(*payload != self.payload()),
+            None => self.data.business_revision + 1,
+        };
         let key = self
             .key
             .as_ref()
@@ -3019,8 +3026,12 @@ fn apply_account_folder_ids(v: &mut Vault, id: &str, ids: Vec<String>) -> Result
 
 fn run_local_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String> {
     let previous = v.clone();
+    v.revision_basis = Some((previous.data.business_revision, previous.payload()));
     match do_command(v, command, args) {
-        Ok(result) => Ok(result),
+        Ok(result) => {
+            v.revision_basis = previous.revision_basis;
+            Ok(result)
+        }
         Err(error) => {
             *v = previous;
             Err(error)
@@ -5569,6 +5580,43 @@ mod tests {
             "folderIds":["missing"], "expectedRevision":vault.data.business_revision});
         assert!(run_local_command(&mut vault, "update_account", invalid).is_err());
         assert_eq!(serde_json::to_value(&vault.data).unwrap(), after);
+        drop(vault);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_preferences_does_not_invalidate_an_account_editor() {
+        let dir = std::env::temp_dir().join(format!("pass-web-prefs-revision-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        let expected = vault.data.business_revision;
+        run_local_command(
+            &mut vault,
+            "set_device_name",
+            json!({"deviceName":"test-device"}),
+        )
+        .unwrap();
+        run_local_command(
+            &mut vault,
+            "set_ui_prefs",
+            json!({"prefs":{"autoSyncIntervalMinutes":0}}),
+        )
+        .unwrap();
+        run_local_command(
+            &mut vault,
+            "set_sync_settings",
+            json!({"settings":{"enabled":false}}),
+        )
+        .unwrap();
+        assert_eq!(vault.data.business_revision, expected);
+        run_local_command(
+            &mut vault,
+            "create_account",
+            json!({
+                "input":{"sites":["prefs.invalid"],"username":"saved"},"expectedRevision":expected
+            }),
+        )
+        .unwrap();
+        assert_eq!(vault.data.business_revision, expected + 1);
         drop(vault);
         fs::remove_dir_all(dir).unwrap();
     }

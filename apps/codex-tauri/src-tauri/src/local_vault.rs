@@ -64,9 +64,6 @@ pub(crate) fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<(), 
 
 pub(crate) fn load_or_create_key(data_dir: &Path) -> Result<[u8; 32], String> {
     ensure_data_dir(data_dir)?;
-    if let Some(key) = crate::vault_key::cached(data_dir) {
-        return Ok(key);
-    }
     let record_path = data_dir.join("app_lock.json");
     if record_path.exists() {
         let record: serde_json::Value =
@@ -76,6 +73,9 @@ pub(crate) fn load_or_create_key(data_dir: &Path) -> Result<[u8; 32], String> {
             .get("wrappedVaultKey")
             .is_some_and(|value| !value.is_null())
         {
+            if let Some(key) = crate::vault_key::cached(data_dir) {
+                return Ok(key);
+            }
             return Err("应用已锁定，需要主密码解锁整份保险库".into());
         }
         if record.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
@@ -90,6 +90,9 @@ pub(crate) fn load_or_create_key(data_dir: &Path) -> Result<[u8; 32], String> {
                     .map_err(|_| "关闭锁的数据密钥长度无效".into());
             }
         }
+    }
+    if let Some(key) = crate::vault_key::cached(data_dir) {
+        return Ok(key);
     }
     let path = data_dir.join(KEY_FILE);
     if path.exists() {

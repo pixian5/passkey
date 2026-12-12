@@ -369,7 +369,8 @@ fn timing_eq(a: &[u8], b: &[u8]) -> bool {
 impl AppLockState {
     pub fn public_state(&self, data_dir: &Path) -> AppLockPublicState {
         let record = load_record(data_dir);
-        let enabled = record.as_ref().map(|r| r.enabled).unwrap_or(false);
+        let invalid_record = lock_path(data_dir).exists() && record.is_none();
+        let enabled = invalid_record || record.as_ref().map(|r| r.enabled).unwrap_or(false);
         let has_password = record.is_some();
         let idle = record
             .as_ref()
@@ -387,6 +388,10 @@ impl AppLockState {
             .unwrap_or_else(default_background_lock_delay_seconds)
             .clamp(0, 3600);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if invalid_record {
+            guard.unlocked = false;
+            guard.session_key = None;
+        }
         if enabled {
             match policy {
                 AppLockPolicy::IdleTimeout => {
