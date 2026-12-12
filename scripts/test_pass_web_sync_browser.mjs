@@ -55,14 +55,19 @@ async function clickCommand(page, selector, command) {
   return (await response.json()).result;
 }
 
-async function openSettings(page) {
+async function openSettings(page, tab = "sync") {
   if (await page.locator("#settingsModal").isHidden()) {
     // 打开设置还会继续读取补偿队列并回填设备名，等最后的锁状态读取完成。
     const pending = commandResponse(page, "get_lock_state");
     await page.locator("#btn-open-settings").click();
-    await pending;
+    await (await pending).finished();
   }
-  await page.locator('[data-settings-tab="sync"]').click();
+  // 每次切换页签也会重新读取设置，填写之前等待对应读取结束。
+  if (!(await page.locator('[data-pane="' + tab + '"]').getAttribute("class")).includes("active")) {
+    const pending = commandResponse(page, "get_lock_state");
+    await page.locator('[data-settings-tab="' + tab + '"]').click();
+    await (await pending).finished();
+  }
 }
 
 async function closeSettings(page) {
@@ -71,16 +76,16 @@ async function closeSettings(page) {
 }
 
 async function configure(page, name) {
-  await openSettings(page);
-  await page.locator('[data-settings-tab="general"]').click();
+  await openSettings(page, "general");
   const savedDevice = page.waitForResponse((response) =>
     response.url().endsWith("/api/invoke/set_device_name") &&
     response.request().postDataJSON()?.deviceName === name
   );
   await page.locator("#deviceName").fill(name);
-  await page.locator('[data-settings-tab="sync"]').click();
+  await page.locator("#deviceName").press("Tab");
   assert.ok((await savedDevice).ok());
   assert.equal((await invoke(page, "get_app_state")).deviceName, name);
+  await openSettings(page);
   await page.locator("#autoSyncInterval").selectOption("0");
   await page.locator("#syncBaseUrl").fill(syncUrl);
   await page.locator("#syncToken").fill(token);
