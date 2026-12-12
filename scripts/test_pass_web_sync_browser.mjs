@@ -37,7 +37,7 @@ async function syncRequest(path, method = "GET") {
     headers: { Authorization: "Bearer " + token },
     signal: AbortSignal.timeout(5000),
   });
-  assert.ok(response.ok(), "同步服务测试控制请求失败");
+  assert.ok(response.ok, "同步服务测试控制请求失败");
   return response.json();
 }
 
@@ -202,16 +202,19 @@ try {
   // 同一字段的两次修改用于验证预览和冲突后的确定性取值。
   await saveAccount(a, { password: "synthetic-final-A" });
   await runSync(a);
+  const beforePreview = await readAccount(b);
   await openSettings(b);
   const preview = await clickCommand(b, "#btn-sync-preview", "sync_preview");
   assert.equal(preview.report.ok, true);
-  assert.equal((await readAccount(b)).password, "synthetic-password-A", "预览意外改变本地");
+  assert.equal(preview.report.dryRun, true);
+  assert.deepEqual(await readAccount(b), beforePreview, "预览意外改变本地");
   await b.locator("#syncPreviewDiff").waitFor({ state: "visible" });
   const previewText = await b.locator("#syncPreviewDiff").innerText();
   assert.ok(previewText.includes("密码"), "预览没有提示密码字段发生变化");
   assert.ok(!previewText.includes("synthetic-final-"));
   await closeSettings(b);
   await saveAccount(b, { password: "synthetic-final-B" });
+  assert.ok((await readAccount(b)).passwordUpdatedAtMs > (await readAccount(a)).passwordUpdatedAtMs);
   await syncRequest("/__test/arm", "POST");
   await Promise.all([runSync(a), runSync(b)]);
   await runSync(a);
