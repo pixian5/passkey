@@ -5620,6 +5620,65 @@ mod tests {
         drop(vault);
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    #[ignore = "手动运行合成数据性能与全新目录恢复基线"]
+    fn synthetic_vault_performance_and_restore_baseline() {
+        for count in [100, 1_000, 10_000] {
+            let dir = std::env::temp_dir().join(format!("pass-web-benchmark-{}", Uuid::new_v4()));
+            let mut vault = Vault::open(dir.clone()).unwrap();
+            vault.data.accounts = (0..count)
+                .map(|index| PasswordAccount {
+                    record_id: Some(format!("synthetic-{index}")),
+                    account_id: format!("account-{index}"),
+                    sites: vec![format!("site-{index}.invalid")],
+                    username: format!("user-{index}"),
+                    password: "synthetic-only-password".into(),
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    password_updated_at_ms: 100,
+                    ..Default::default()
+                })
+                .collect();
+            normalize_order_state(&mut vault.data);
+            let started = std::time::Instant::now();
+            vault.save().unwrap();
+            let initial_save_ms = started.elapsed().as_millis();
+            let started = std::time::Instant::now();
+            let merged = pass_merge::v2::merge_sync_payloads(vault.payload(), vault.payload());
+            let merge_ms = started.elapsed().as_millis();
+            assert_eq!(merged.accounts.len(), count);
+            let started = std::time::Instant::now();
+            for index in 0..3 {
+                run_local_command(
+                    &mut vault,
+                    "update_account",
+                    json!({
+                        "id":"synthetic-0", "input":{"sites":["site-0.invalid"],"username":"user-0",
+                        "password":"synthetic-only-password","note":format!("edit-{index}")}
+                    }),
+                )
+                .unwrap();
+            }
+            let edits_ms = started.elapsed().as_millis();
+            let expected = vault.payload();
+            let bytes = fs::metadata(dir.join(VAULT_FILE)).unwrap().len();
+            drop(vault);
+            let restored_dir = dir.with_extension("restored");
+            fs::create_dir(&restored_dir).unwrap();
+            for name in [VAULT_FILE, KEY_FILE] {
+                fs::copy(dir.join(name), restored_dir.join(name)).unwrap();
+            }
+            let started = std::time::Instant::now();
+            let restored = Vault::open(restored_dir.clone()).unwrap();
+            let restore_ms = started.elapsed().as_millis();
+            assert_eq!(restored.payload(), expected);
+            println!("VAULT_BASELINE accounts={count} initial_save_ms={initial_save_ms} merge_ms={merge_ms} three_edits_ms={edits_ms} restore_ms={restore_ms} encrypted_bytes={bytes}");
+            drop(restored);
+            fs::remove_dir_all(dir).unwrap();
+            fs::remove_dir_all(restored_dir).unwrap();
+        }
+    }
 }
 
 #[cfg(test)]

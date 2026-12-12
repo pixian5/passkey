@@ -253,8 +253,8 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
     })();
     return storePromise;
   };
-  const persist = async (store) => {
-    store.revision = (Number(store.revision) || 0) + 1;
+  const persist = async (store, changedBusiness = true) => {
+    if (changedBusiness) store.revision = (Number(store.revision) || 0) + 1;
     const snapshot = clone(store);
     await chrome.storage.local.set({ [STORAGE_KEY]: await encryptStore(snapshot) });
     await syncWebBridgeData(snapshot.data);
@@ -374,7 +374,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
         });
         store.snapshots = store.snapshots.slice(0, MAX_SNAPSHOTS);
         try {
-          await persist(store);
+          await persist(store, JSON.stringify(payloadFromData(before)) !== JSON.stringify(payloadFromData(after)));
         } catch (error) {
           store.data = before;
           store.undo.length = undoLength;

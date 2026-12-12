@@ -14,6 +14,7 @@ const token = process.env.PASS_WEB_SYNC_TEST_TOKEN;
 const webUrl = "http://127.0.0.1:" + process.env.PASS_WEB_EXTENSION_PORT;
 const key = randomBytes(32).toString("base64url");
 const context = await chromium.launchPersistentContext(profile, {
+  channel: "chromium",
   headless: true,
   args: ["--disable-extensions-except=" + extension, "--load-extension=" + extension],
 });

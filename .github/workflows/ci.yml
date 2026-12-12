@@ -156,6 +156,8 @@ jobs:
         run: cargo install cargo-audit --locked
       - name: Dependency advisories
         run: |
-          (cd core/pass_core && cargo audit)
-          (cd apps/pass-web && cargo audit)
-          (cd apps/codex-tauri/src-tauri && cargo audit)
+          result=0
+          (cd core/pass_core && cargo audit) || result=1
+          (cd apps/pass-web && cargo audit) || result=1
+          (cd apps/codex-tauri/src-tauri && cargo audit) || result=1
+          exit "$result"
