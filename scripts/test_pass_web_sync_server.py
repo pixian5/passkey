@@ -83,6 +83,7 @@ def main() -> int:
     image = sys.argv[1]
     working_dir = Path(sys.argv[2]).resolve()
     token = secrets.token_urlsafe(24)
+    extension_token = secrets.token_urlsafe(24)
     containers = []
     server = None
     server_thread = None
@@ -91,7 +92,7 @@ def main() -> int:
             host="127.0.0.1",
             port=0,
             db_path=working_dir / "sync" / "state.sqlite3",
-            token_scopes={token: "default"},
+            token_scopes={token: "default", extension_token: "extension"},
             rate_limit_per_minute=1000,
         )
         server = PassSyncHTTPServer((config.host, config.port), ConcurrentHandler, config)
@@ -139,6 +140,19 @@ def main() -> int:
             env=environment,
             check=True,
             timeout=180,
+        )
+        extension_port = web_ports[1] + 1
+        name = f"pass-extension-web-{os.getpid()}"
+        containers.append(name)
+        subprocess.run([
+            "docker", "run", "-d", "--name", name, "--network", "host",
+            "-e", "PASS_WEB_HOST=127.0.0.1", "-e", f"PASS_WEB_PORT={extension_port}", image,
+        ], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            ["node", str(ROOT / "scripts/test_pass_web_extension_browser.mjs")],
+            env={**environment, "PASS_WEB_SYNC_TEST_TOKEN": extension_token,
+                 "PASS_WEB_EXTENSION_PORT": str(extension_port)},
+            check=True, timeout=120,
         )
         print("PASS_WEB_DUAL_SYNC_OK", flush=True)
         return 0

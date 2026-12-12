@@ -10,6 +10,8 @@ on:
       - apps/codex-tauri/**
       - core/pass_core/**
       - scripts/test_pass_web_*
+      - apps/extension_chrome_web/**
+      - apps/extension_shared/**
       - .dockerignore
   pull_request:
     paths:
@@ -19,6 +21,8 @@ on:
       - apps/codex-tauri/**
       - core/pass_core/**
       - scripts/test_pass_web_*
+      - apps/extension_chrome_web/**
+      - apps/extension_shared/**
       - .dockerignore
   workflow_dispatch:
 
@@ -40,6 +44,10 @@ jobs:
         run: |
           google-chrome --version
           npm install --prefix "$RUNNER_TEMP/pass-web-browser" --ignore-scripts --no-save --no-audit --no-fund playwright-core@1.56.1
+          node "$RUNNER_TEMP/pass-web-browser/node_modules/playwright-core/cli.js" install --with-deps chromium
+          npm --prefix apps/extension_shared ci
+          npm --prefix apps/extension_shared run build
+          cp apps/extension_shared/dist/*.js apps/extension_chrome_web/dist/
       - uses: dtolnay/rust-toolchain@1.86.0
         with:
           components: rustfmt
