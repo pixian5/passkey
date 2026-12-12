@@ -127,6 +127,13 @@ jobs:
       - run: node --test ../../extension_shared/tests/frontend_dist.test.mjs
       - run: node ../../../scripts/version.mjs check
       - run: cargo test --locked
+      - name: 实际桌面程序的加密备份恢复
+        shell: bash
+        run: |
+          cargo build --locked
+          binary=target/debug/codex-tauri
+          if [[ "$RUNNER_OS" == "Windows" ]]; then binary+=.exe; fi
+          node ../../../scripts/test_desktop_protection_cli.mjs "$binary"
       - run: cargo build --manifest-path ../../../core/pass_core/Cargo.toml -p pass-merge --bin pass-merge-cli --locked
       - run: node ../../../core/pass_core/js/check_merge_parity.mjs
 
