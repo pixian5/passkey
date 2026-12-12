@@ -41,6 +41,8 @@ jobs:
           google-chrome --version
           npm install --prefix "$RUNNER_TEMP/pass-web-browser" --ignore-scripts --no-save --no-audit --no-fund playwright-core@1.56.1
       - uses: dtolnay/rust-toolchain@1.86.0
+        with:
+          components: rustfmt
       - name: 检查网页后端回归
         run: |
           cargo fmt --manifest-path apps/pass-web/Cargo.toml --check
