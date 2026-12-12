@@ -16,7 +16,7 @@ WORKDIR /src
 COPY core/pass_core /src/core/pass_core
 COPY apps/pass-web /src/apps/pass-web
 COPY --from=web-assets /src/apps/codex-tauri/dist /src/apps/codex-tauri/dist
-RUN cargo build --manifest-path apps/pass-web/Cargo.toml --release
+RUN cargo build --manifest-path apps/pass-web/Cargo.toml --release --locked
 
 FROM debian:bookworm-slim
 # 基础镜像可能早于安全补丁发布；刷新已有系统包，避免遗留 perl-base 等已修复漏洞。

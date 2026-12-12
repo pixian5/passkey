@@ -1,0 +1,44 @@
+name: Pass Web Container
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/pass-web-container.yml
+      - apps/pass-web/**
+      - apps/codex-tauri/**
+      - core/pass_core/**
+      - scripts/test_pass_web_*
+      - .dockerignore
+  pull_request:
+    paths:
+      - .github/workflows/pass-web-container.yml
+      - apps/pass-web/**
+      - apps/codex-tauri/**
+      - core/pass_core/**
+      - scripts/test_pass_web_*
+      - .dockerignore
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 准备无窗口浏览器验收
+        run: |
+          google-chrome --version
+          npm install --prefix "$RUNNER_TEMP/pass-web-browser" --ignore-scripts --no-save --no-audit --no-fund playwright-core@1.56.1
+      - name: 验证容器启动和数据恢复
+        run: |
+          export PASS_WEB_BROWSER_MODULE="$RUNNER_TEMP/pass-web-browser/node_modules/playwright-core/index.mjs"
+          bash scripts/test_pass_web_container_lifecycle.sh
