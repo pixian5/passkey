@@ -12,7 +12,17 @@ flock -w 120 9
 if [[ ! -d "$root/source/.git" ]]; then
   git clone --no-checkout https://github.com/pixian5/passkey.git "$root/source"
 fi
-git -C "$root/source" fetch origin master
+if ! git -C "$root/source" cat-file -e "$commit^{commit}" 2>/dev/null ||
+   ! git -C "$root/source" merge-base --is-ancestor "$commit" origin/master; then
+  fetched=0
+  for _attempt in 1 2 3; do
+    if timeout 45 git -C "$root/source" -c http.version=HTTP/1.1 -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=15 fetch origin master; then
+      fetched=1
+      break
+    fi
+  done
+  [[ "$fetched" == 1 ]]
+fi
 git -C "$root/source" merge-base --is-ancestor "$commit" origin/master
 release="$root/releases/$commit"
 if [[ ! -d "$release" ]]; then
