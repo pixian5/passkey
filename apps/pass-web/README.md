@@ -77,10 +77,7 @@ bash scripts/test_all.sh --docker
 
 当前事实和安全边界见 [`../../docs/current-app-extension-implementation-reference-zh.md`](../../docs/current-app-extension-implementation-reference-zh.md)。
 
-Ubuntu 可参考 `pass-web.service.example`，Caddy 可参考 `Caddyfile.example`。仓库中的
-`.github/workflows/deploy-pass-web.yml` 会在每次相关提交后运行验证；只有配置仓库变量
-`PASS_WEB_DEPLOY_ENABLED=true` 并提供 `PASS_WEB_SERVER_HOST`、`PASS_WEB_SERVER_USER`、
-`PASS_WEB_SERVER_SSH_KEY` secrets 后才会自动 SSH 到服务器执行 Docker 部署。
+Ubuntu（发行版）可参考 `pass-web.service.example`，Caddy（反向代理）可参考 `Caddyfile.example`。按用户要求，部署工作流已停用且仅保留手动触发配置，提交后只运行检查，不自动更新服务器。本次腾讯云原生网页服务的目录、维护和后台验收见[安装记录](../../docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)。
 
 ## 后续阶段
 
