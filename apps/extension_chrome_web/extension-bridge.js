@@ -309,15 +309,18 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       return true;
     });
     let backgroundLockTimer;
+    let windowBlurred = false;
     globalThis.addEventListener?.("blur", () => {
+      windowBlurred = true;
       void getLock().then((lock) => {
-        if (!lock.enabled || lock.locked || lock.lockPolicy !== "onBackground") return;
+        if (!windowBlurred || !lock.enabled || lock.locked || lock.lockPolicy !== "onBackground") return;
+        clearTimeout(backgroundLockTimer);
         backgroundLockTimer = setTimeout(() => {
-          void sendBackgroundMessage({ type: "PASS_LOCK_NOW" });
+          if (windowBlurred) void sendBackgroundMessage({ type: "PASS_LOCK_NOW" }).catch(() => {});
         }, Math.max(0, lock.backgroundLockDelaySeconds) * 1000);
-      });
+      }).catch(() => {});
     });
-    globalThis.addEventListener?.("focus", () => clearTimeout(backgroundLockTimer));
+    globalThis.addEventListener?.("focus", () => { windowBlurred = false; clearTimeout(backgroundLockTimer); });
   }
 
   let mutationChain = Promise.resolve();

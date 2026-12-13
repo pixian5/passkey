@@ -1974,8 +1974,9 @@ const refreshLock = async ({ probeBiometric = false } = {}) => {
 };
 
 // 后台锁变化立即清理页面敏感状态，不等待定时轮询。
-window.addEventListener("pass-extension-lock-changed", async () => {
-  try {
+let extensionLockNotifications = Promise.resolve();
+window.addEventListener("pass-extension-lock-changed", () => {
+  extensionLockNotifications = extensionLockNotifications.catch(() => {}).then(async () => {
     await refreshLock();
     if (lockState.locked) {
       state = createEmptyState();
@@ -1990,10 +1991,14 @@ window.addEventListener("pass-extension-lock-changed", async () => {
       }
       uiPrefs = normalizeUiPrefs({});
       render();
+    } else {
+      await refreshState();
+      await loadUiPrefs();
+      await loadSyncSettings();
     }
-  } catch (error) {
+  }).catch((error) => {
     logInfo("extension-lock-notification-failed", { error: String(error) });
-  }
+  });
 });
 
 const noteActivity = async () => {
