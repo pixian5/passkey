@@ -53,6 +53,9 @@ const {
   setSyncOutbox,
   sanitizeHistoryAction,
   unlockDataEncryption,
+  migrateWorkspaceProtection,
+  readWorkspaceValue,
+  writeWorkspaceValue,
 } = await import("../data_store.js");
 const {
   base64ToBytes,
@@ -378,13 +381,15 @@ test("更新主密码、关闭保护和重新启用都会保持 v4 包装可用"
   await disableDataEncryption(nextPassword, nextCredential);
   let stored = await local.get([WRAPPED_KEY, LEGACY_KEY]);
   assert.equal(stored[WRAPPED_KEY], undefined);
-  assert.equal(stored[LEGACY_KEY], undefined);
+  assert.deepEqual(base64ToBytes(stored[LEGACY_KEY]), rawKey);
   assert.deepEqual(
     base64ToBytes((await session.get([SESSION_KEY]))[SESSION_KEY]),
     rawKey
   );
 
-  // Re-enable wraps the still-session key without minting a replacement.
+  // 关闭保护后冷启动仍读取原密钥，再次启用不能生成替代密钥。
+  await lockDataEncryption();
+  await resetDataStoreRuntimeForTests();
   await unlockDataEncryption(nextPassword, nextCredential);
   stored = await local.get([WRAPPED_KEY, LEGACY_KEY]);
   assert.equal(stored[WRAPPED_KEY].version, 4);
@@ -393,6 +398,48 @@ test("更新主密码、关闭保护和重新启用都会保持 v4 包装可用"
     base64ToBytes((await session.get([SESSION_KEY]))[SESSION_KEY]),
     rawKey
   );
+});
+
+test("管理工作区迁移后裸密钥删除且设置与备份只在解锁时可读", async () => {
+  const key = "pass.web.workspace.bridge.v1";
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  const cryptoKey = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt"]);
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const payload = { data: { accounts: [{ password: "synthetic-workspace-secret" }] }, revision: 3 };
+  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: new TextEncoder().encode(key) },
+    cryptoKey, new TextEncoder().encode(JSON.stringify(payload)));
+  await local.set({
+    [key]: { version: 1, nonceBase64: bytesToBase64(nonce), ciphertextBase64: bytesToBase64(new Uint8Array(cipher)) },
+    "pass.web.workspace.bridge.dataKey.v1": bytesToBase64(raw),
+  });
+  await migrateWorkspaceProtection();
+  assert.deepEqual(await readWorkspaceValue(key), payload);
+  const migrated = await local.get([key, "pass.web.workspace.bridge.dataKey.v1", "pass.web.workspace.protectionBackup.v2"]);
+  assert.equal(migrated[key].version, 2);
+  assert.equal(migrated["pass.web.workspace.bridge.dataKey.v1"], undefined);
+  assert.equal(migrated["pass.web.workspace.protectionBackup.v2"].version, 2);
+  assert.ok(!JSON.stringify(migrated).includes("synthetic-workspace-secret"));
+  const password = " workspace master ";
+  const credential = await createLockMasterCredential(password);
+  await unlockDataEncryption(password, credential);
+  await writeWorkspaceValue("pass.web.workspace.sync.v1", { syncSettings: { authToken: "synthetic-token" } });
+  await lockDataEncryption();
+  await assert.rejects(() => readWorkspaceValue(key), /锁定/);
+  await assert.rejects(() => unlockDataEncryption("workspace master", credential));
+  await unlockDataEncryption(password, credential);
+  assert.deepEqual(await readWorkspaceValue(key), payload);
+  assert.equal((await readWorkspaceValue("pass.web.workspace.sync.v1")).syncSettings.authToken, "synthetic-token");
+});
+
+test("工作区认证失败不能删除唯一裸密钥或覆盖旧密文", async () => {
+  const key = "pass.web.workspace.bridge.v1";
+  const corrupt = { version: 1, nonceBase64: bytesToBase64(new Uint8Array(12)), ciphertextBase64: bytesToBase64(new Uint8Array(32)) };
+  const raw = bytesToBase64(crypto.getRandomValues(new Uint8Array(32)));
+  await local.set({ [key]: corrupt, "pass.web.workspace.bridge.dataKey.v1": raw });
+  await assert.rejects(() => migrateWorkspaceProtection());
+  const after = await local.get([key, "pass.web.workspace.bridge.dataKey.v1"]);
+  assert.deepEqual(after[key], corrupt);
+  assert.equal(after["pass.web.workspace.bridge.dataKey.v1"], raw);
 });
 
 test("迁移标记已存在时仍会转换 Safari 新来源中的旧集合", async () => {

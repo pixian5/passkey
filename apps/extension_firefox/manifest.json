@@ -1,9 +1,11 @@
 {
   "manifest_version": 3,
-  "content_security_policy": { "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
   "name": "Pass - Firefox Extension",
   "description": "Password manager extension for Firefox with device name, domain alias groups, autofill, and encrypted local vault.",
-  "version": "2.2.7",
+  "version": "2.2.8",
   "browser_specific_settings": {
     "gecko": {
       "id": "pass@pixian5.github.io",

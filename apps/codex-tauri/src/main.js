@@ -1973,6 +1973,29 @@ const refreshLock = async ({ probeBiometric = false } = {}) => {
   return lockState;
 };
 
+// 后台锁变化立即清理页面敏感状态，不等待定时轮询。
+window.addEventListener("pass-extension-lock-changed", async () => {
+  try {
+    await refreshLock();
+    if (lockState.locked) {
+      state = createEmptyState();
+      clearAccountSelection();
+      closeEdit();
+      closeSettings();
+      closeHistory();
+      for (const element of [els.syncToken, els.syncEncKey, els.lockPassword, els.lockPassword2, els.unlockPassword,
+        els.password, els.totpSecret, els.recoveryCodes, els.note, els.username,
+        els.lockCurrentPassword, els.lockNewPassword, els.lockNewPassword2]) {
+        if (element) element.value = "";
+      }
+      uiPrefs = normalizeUiPrefs({});
+      render();
+    }
+  } catch (error) {
+    logInfo("extension-lock-notification-failed", { error: String(error) });
+  }
+});
+
 const noteActivity = async () => {
   try {
     await invoke("lock_touch");

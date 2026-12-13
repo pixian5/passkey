@@ -22,8 +22,12 @@ globalThis.chrome = {
   },
   runtime: {
     lastError: null,
-    sendMessage(_message, callback) {
-      callback({ ok: true });
+    sendMessage(message, callback) {
+      if (message.type === "PASS_WORKSPACE_READ") return callback({ ok: true, value: structuredClone(storage.get(message.payload.key) || null) });
+      if (message.type === "PASS_WORKSPACE_WRITE") {
+        storage.set(message.payload.key, structuredClone(message.payload.value));
+      }
+      callback({ ok: true, enabled: false, locked: false });
     },
   },
 };

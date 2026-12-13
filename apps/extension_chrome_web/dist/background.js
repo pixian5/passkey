@@ -274,6 +274,15 @@
   var DATA_KEY_WRAP_VERSION = 4;
   var DATA_KEY_WRAP_KDF = "PBKDF2-SHA-256";
   var DATA_KEY_WRAP_SALT_BYTES = 16;
+  var WORKSPACE_KEYS = [
+    "pass.web.workspace.bridge.v1",
+    "pass.web.workspace.prefs.v1",
+    "pass.web.workspace.sync.v1",
+    "pass.web.workspace.provision.v1"
+  ];
+  var WORKSPACE_RAW_KEY = "pass.web.workspace.bridge.dataKey.v1";
+  var WORKSPACE_LEGACY_LOCK = "pass.web.workspace.lock.v1";
+  var WORKSPACE_BACKUP_KEY = "pass.web.workspace.protectionBackup.v2";
   var STORAGE_KEY_DATA_BUMP = "pass.data.bump.v1";
   var dbPromise = null;
   var readyPromise = null;
@@ -527,12 +536,16 @@
         rawKey = sessionExistingKey;
       } else {
         const legacy = base64ToBytes(stored[STORAGE_KEY_ENCRYPTION_KEY]);
+        if (legacy.length !== 32 && await hasEncryptedCollections()) {
+          throw new Error("\u672C\u5730\u6570\u636E\u5BC6\u94A5\u7F3A\u5931\uFF0C\u62D2\u7EDD\u751F\u6210\u66FF\u4EE3\u5BC6\u94A5");
+        }
         rawKey = legacy.length === 32 ? legacy : crypto.getRandomValues(new Uint8Array(32));
       }
       await storeWrappedDataKey(password, rawKey);
       await chrome.storage.local.remove(STORAGE_KEY_ENCRYPTION_KEY);
     }
     await cacheUnlockedDataKey(rawKey);
+    await migrateWorkspaceProtection();
   }
   async function rewrapDataEncryption(currentPassword, currentCredential, nextPassword, nextCredential) {
     await unlockDataEncryption(currentPassword, currentCredential);
@@ -540,7 +553,11 @@
     const rawKey = base64ToBytes(session[STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
     if (rawKey.length !== 32) throw new Error("\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u89E3\u9501\u7684\u6570\u636E\u5BC6\u94A5");
     normalizeCredential(nextCredential);
-    await storeWrappedDataKey(nextPassword, rawKey);
+    const wrapped = await createWrappedDataKey(nextPassword, rawKey);
+    await chrome.storage.local.set({
+      [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: wrapped,
+      "pass.lock.masterCredential.v1": nextCredential
+    });
   }
   async function lockDataEncryption() {
     unlockedEncryptionKey = null;
@@ -552,9 +569,67 @@
     const session = await chrome.storage.session.get([STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
     const rawKey = base64ToBytes(session[STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
     if (rawKey.length !== 32) throw new Error("\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u89E3\u9501\u7684\u6570\u636E\u5BC6\u94A5");
-    await chrome.storage.local.remove([STORAGE_KEY_WRAPPED_ENCRYPTION_KEY, STORAGE_KEY_ENCRYPTION_KEY]);
+    await chrome.storage.local.set({ [STORAGE_KEY_ENCRYPTION_KEY]: bytesToBase64(rawKey) });
+    await chrome.storage.local.remove(STORAGE_KEY_WRAPPED_ENCRYPTION_KEY);
     unlockedEncryptionKey = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
     await chrome.storage.session.set({ [STORAGE_KEY_SESSION_ENCRYPTION_KEY]: bytesToBase64(rawKey) });
+  }
+  async function encodeWorkspaceValue(key, value) {
+    const cryptoKey = await loadOrCreateEncryptionKey();
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const plain = new TextEncoder().encode(JSON.stringify(value));
+    try {
+      const ciphertext = await crypto.subtle.encrypt({
+        name: "AES-GCM",
+        iv: nonce,
+        additionalData: new TextEncoder().encode(key)
+      }, cryptoKey, plain);
+      return { version: 2, nonceBase64: bytesToBase64(nonce), ciphertextBase64: bytesToBase64(new Uint8Array(ciphertext)) };
+    } finally {
+      plain.fill(0);
+    }
+  }
+  async function decodeWorkspaceValue(key, value, legacyRawKey) {
+    if (!value?.ciphertextBase64 || !value?.nonceBase64) return value;
+    const modern = Number(value.version) === 2;
+    const cryptoKey = modern ? await loadOrCreateEncryptionKey() : await crypto.subtle.importKey("raw", legacyRawKey, "AES-GCM", false, ["decrypt"]);
+    const plain = new Uint8Array(await crypto.subtle.decrypt({
+      name: "AES-GCM",
+      iv: base64ToBytes(value.nonceBase64),
+      additionalData: new TextEncoder().encode(modern ? key : WORKSPACE_KEYS[0])
+    }, cryptoKey, base64ToBytes(value.ciphertextBase64)));
+    try {
+      return JSON.parse(new TextDecoder().decode(plain));
+    } finally {
+      plain.fill(0);
+    }
+  }
+  async function migrateWorkspaceProtection() {
+    const stored = await chrome.storage.local.get([...WORKSPACE_KEYS, WORKSPACE_RAW_KEY, WORKSPACE_LEGACY_LOCK]);
+    const legacyRaw = base64ToBytes(stored[WORKSPACE_RAW_KEY]);
+    const updates = {};
+    for (const key of WORKSPACE_KEYS) {
+      if (stored[key] === void 0 || Number(stored[key]?.version) === 2) continue;
+      const plain = await decodeWorkspaceValue(key, stored[key], legacyRaw);
+      updates[key] = await encodeWorkspaceValue(key, plain);
+    }
+    if (Object.keys(updates).length) {
+      updates[WORKSPACE_BACKUP_KEY] = await encodeWorkspaceValue(WORKSPACE_BACKUP_KEY, stored);
+      await chrome.storage.local.set(updates);
+    }
+    await chrome.storage.local.remove([WORKSPACE_RAW_KEY, WORKSPACE_LEGACY_LOCK]);
+    legacyRaw.fill(0);
+  }
+  async function readWorkspaceValue(key) {
+    if (!WORKSPACE_KEYS.includes(key)) throw new Error("\u5DE5\u4F5C\u533A\u952E\u4E0D\u5141\u8BB8");
+    await migrateWorkspaceProtection();
+    const stored = await chrome.storage.local.get([key]);
+    return stored[key] === void 0 ? null : decodeWorkspaceValue(key, stored[key]);
+  }
+  async function writeWorkspaceValue(key, value) {
+    if (!WORKSPACE_KEYS.includes(key)) throw new Error("\u5DE5\u4F5C\u533A\u952E\u4E0D\u5141\u8BB8");
+    await migrateWorkspaceProtection();
+    await chrome.storage.local.set({ [key]: await encodeWorkspaceValue(key, value) });
   }
   async function deriveWrappingKey(password, saltBytes, iterations) {
     const keyMaterial = await crypto.subtle.importKey(
@@ -640,7 +715,7 @@
     if (rawKey.length !== 32) throw new Error("\u672C\u5730\u6570\u636E\u5BC6\u94A5\u957F\u5EA6\u65E0\u6548");
     return rawKey;
   }
-  async function storeWrappedDataKey(password, rawKey) {
+  async function createWrappedDataKey(password, rawKey) {
     const wrapSalt = crypto.getRandomValues(new Uint8Array(DATA_KEY_WRAP_SALT_BYTES));
     const nonce = crypto.getRandomValues(new Uint8Array(12));
     const wrappingKey = await deriveWrappingKey(password, wrapSalt, LOCK_PBKDF2_ITERATIONS);
@@ -649,16 +724,17 @@
       wrappingKey,
       rawKey
     );
-    await chrome.storage.local.set({
-      [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: {
-        version: DATA_KEY_WRAP_VERSION,
-        kdf: DATA_KEY_WRAP_KDF,
-        iterations: LOCK_PBKDF2_ITERATIONS,
-        wrapSaltBase64: bytesToBase64(wrapSalt),
-        nonceBase64: bytesToBase64(nonce),
-        ciphertextBase64: bytesToBase64(new Uint8Array(ciphertext))
-      }
-    });
+    return {
+      version: DATA_KEY_WRAP_VERSION,
+      kdf: DATA_KEY_WRAP_KDF,
+      iterations: LOCK_PBKDF2_ITERATIONS,
+      wrapSaltBase64: bytesToBase64(wrapSalt),
+      nonceBase64: bytesToBase64(nonce),
+      ciphertextBase64: bytesToBase64(new Uint8Array(ciphertext))
+    };
+  }
+  async function storeWrappedDataKey(password, rawKey) {
+    await chrome.storage.local.set({ [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: await createWrappedDataKey(password, rawKey) });
   }
   async function cacheUnlockedDataKey(rawKey) {
     await chrome.storage.session.set({ [STORAGE_KEY_SESSION_ENCRYPTION_KEY]: bytesToBase64(rawKey) });
@@ -1871,7 +1947,7 @@
   }
 
   // extension_version.js
-  var PASS_EXTENSION_VERSION = "2.2.7";
+  var PASS_EXTENSION_VERSION = "2.2.8";
 
   // webauthn_diagnostics.js
   var MAX_DIAGNOSTIC_EVENTS = 40;
@@ -2773,9 +2849,19 @@
     "PASS_SYNC_OUTBOX_STATUS",
     "PASS_SYNC_OUTBOX_CLEAR_INACTIVE",
     "PASS_SYNC_SNAPSHOTS_LIST",
-    "PASS_SYNC_SNAPSHOT_RESTORE"
+    "PASS_SYNC_SNAPSHOT_RESTORE",
+    "PASS_WORKSPACE_READ",
+    "PASS_WORKSPACE_WRITE"
   ]);
   var webBridgeSyncChain = Promise.resolve();
+  var workspaceProtectionChain = Promise.resolve();
+  var withWorkspaceProtection = (callback) => {
+    const run = workspaceProtectionChain.catch(() => {
+    }).then(callback);
+    workspaceProtectionChain = run.catch(() => {
+    });
+    return run;
+  };
   var SYNC_HTTP_TIMEOUT_MS = 3e4;
   async function fetchWithSyncTimeout(url, options = {}, stage = "\u540C\u6B65\u8BF7\u6C42") {
     const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -3510,6 +3596,13 @@
         sendResponse({ ok: false, error: "\u62D2\u7EDD\u6765\u81EA\u5176\u4ED6\u6269\u5C55\u6216\u7F51\u9875\u7684\u6D88\u606F" });
         return;
       }
+      if (["PASS_WORKSPACE_READ", "PASS_WORKSPACE_WRITE", "PASS_WORKSPACE_LOCK_MANAGE"].includes(message?.type)) {
+        const managementUrl = chrome.runtime.getURL("web-options.html");
+        if (String(sender?.url || "").split(/[?#]/)[0] !== managementUrl) {
+          sendResponse({ ok: false, error: "\u4EC5\u5141\u8BB8\u6269\u5C55\u7BA1\u7406\u9875\u8BBF\u95EE\u5DE5\u4F5C\u533A" });
+          return;
+        }
+      }
       if (SENSITIVE_MESSAGE_TYPES.has(message?.type)) {
         const lockStatus = await getBackgroundLockStatus();
         if (lockStatus.locked) {
@@ -3518,14 +3611,30 @@
         }
       }
       switch (message?.type) {
+        case "PASS_WORKSPACE_READ":
+          sendResponse(await withWorkspaceProtection(async () => {
+            if ((await getBackgroundLockStatus()).locked) throw new Error("\u6269\u5C55\u5DF2\u9501\u5B9A");
+            return { ok: true, value: await readWorkspaceValue(message.payload?.key) };
+          }));
+          return;
+        case "PASS_WORKSPACE_WRITE":
+          await withWorkspaceProtection(async () => {
+            if ((await getBackgroundLockStatus()).locked) throw new Error("\u6269\u5C55\u5DF2\u9501\u5B9A");
+            await writeWorkspaceValue(message.payload?.key, message.payload?.value);
+          });
+          sendResponse({ ok: true });
+          return;
+        case "PASS_WORKSPACE_LOCK_MANAGE":
+          sendResponse(await withWorkspaceProtection(() => manageWorkspaceLock(message.payload)));
+          return;
         case "PASS_LOCK_STATUS":
           sendResponse(await getBackgroundLockStatus());
           return;
         case "PASS_LOCK_UNLOCK":
-          sendResponse(await unlockBackground(message.payload?.password));
+          sendResponse(await withWorkspaceProtection(() => unlockBackground(message.payload?.password)));
           return;
         case "PASS_LOCK_NOW":
-          await lockBackground();
+          await withWorkspaceProtection(() => lockBackground());
           sendResponse({ ok: true, locked: true });
           return;
         case "PASS_LOCK_CONFIGURE_DATA":
@@ -3617,10 +3726,15 @@
       STORAGE_KEY_LOCK_ENABLED,
       STORAGE_KEY_LOCK_POLICY,
       STORAGE_KEY_LOCK_IDLE_MINUTES,
-      STORAGE_KEY_LOCK_MASTER_CREDENTIAL
+      STORAGE_KEY_LOCK_MASTER_CREDENTIAL,
+      "pass.lock.backgroundDelaySeconds"
     ]);
     const enabled = Boolean(settings[STORAGE_KEY_LOCK_ENABLED]) && Boolean(normalizeLockMasterCredential(settings[STORAGE_KEY_LOCK_MASTER_CREDENTIAL]));
-    if (!enabled) return { ok: true, enabled: false, locked: false };
+    if (!enabled) {
+      const legacy = await chrome.storage.local.get(["pass.web.workspace.lock.v1"]);
+      if (legacy["pass.web.workspace.lock.v1"]?.enabled) return { ok: true, enabled: true, locked: true, legacyWorkspace: true };
+      return { ok: true, enabled: false, locked: false };
+    }
     const session = await chrome.storage.session.get([
       STORAGE_KEY_LOCK_UNLOCKED_AT,
       STORAGE_KEY_LOCK_LAST_ACTIVITY
@@ -3633,7 +3747,58 @@
       locked = Date.now() - lastActivityAtMs >= idleMinutes * 60 * 1e3;
       if (locked) await lockBackground();
     }
-    return { ok: true, enabled: true, locked };
+    return {
+      ok: true,
+      enabled: true,
+      locked,
+      lockPolicy: settings[STORAGE_KEY_LOCK_POLICY],
+      idleLockMinutes: settings[STORAGE_KEY_LOCK_IDLE_MINUTES],
+      backgroundLockDelaySeconds: settings["pass.lock.backgroundDelaySeconds"]
+    };
+  }
+  async function manageWorkspaceLock(payload) {
+    const action = String(payload?.action || "");
+    const stored = await chrome.storage.local.get([STORAGE_KEY_LOCK_ENABLED, STORAGE_KEY_LOCK_MASTER_CREDENTIAL]);
+    const credential = normalizeLockMasterCredential(stored[STORAGE_KEY_LOCK_MASTER_CREDENTIAL]);
+    const password = String(payload?.password || "");
+    if (action === "enable") {
+      if (stored[STORAGE_KEY_LOCK_ENABLED] && credential) throw new Error("\u5E94\u7528\u9501\u5DF2\u542F\u7528");
+      if (!password || password !== String(payload?.confirm || "")) throw new Error("\u4E24\u6B21\u4E3B\u5BC6\u7801\u4E0D\u4E00\u81F4\u6216\u4E3A\u7A7A");
+      const legacy = (await chrome.storage.local.get(["pass.web.workspace.lock.v1"]))["pass.web.workspace.lock.v1"];
+      if (legacy?.enabled && !await verifyLockMasterPassword({
+        version: 2,
+        saltBase64: legacy.saltBase64,
+        digestBase64: legacy.verifierBase64,
+        iterations: legacy.iterations
+      }, password)) throw new Error("\u65E7\u5DE5\u4F5C\u533A\u4E3B\u5BC6\u7801\u9519\u8BEF\uFF0C\u62D2\u7EDD\u8FC1\u79FB");
+      const next = await createLockMasterCredential(password);
+      await migrateWorkspaceProtection();
+      await unlockDataEncryption(password, next);
+      await chrome.storage.local.set({ [STORAGE_KEY_LOCK_MASTER_CREDENTIAL]: next, [STORAGE_KEY_LOCK_ENABLED]: true });
+    } else {
+      if (action === "preferences") {
+        if ((await getBackgroundLockStatus()).locked) throw new Error("\u6269\u5C55\u5DF2\u9501\u5B9A");
+      } else if (!credential || !await verifyLockMasterPassword(credential, password)) throw new Error("\u4E3B\u5BC6\u7801\u9519\u8BEF");
+      if (action === "disable") {
+        await disableDataEncryption(password, credential);
+        await chrome.storage.local.set({ [STORAGE_KEY_LOCK_ENABLED]: false });
+      } else if (action === "change") {
+        const nextPassword = String(payload?.nextPassword || "");
+        if (!nextPassword || nextPassword !== String(payload?.confirm || "")) throw new Error("\u4E24\u6B21\u4E3B\u5BC6\u7801\u4E0D\u4E00\u81F4\u6216\u4E3A\u7A7A");
+        const next = await createLockMasterCredential(nextPassword);
+        await rewrapDataEncryption(password, credential, nextPassword, next);
+        await chrome.storage.local.set({ [STORAGE_KEY_LOCK_MASTER_CREDENTIAL]: next });
+      } else if (action !== "preferences") throw new Error("\u672A\u77E5\u9501\u64CD\u4F5C");
+    }
+    if (payload?.lockPolicy) await chrome.storage.local.set({
+      [STORAGE_KEY_LOCK_POLICY]: String(payload.lockPolicy),
+      [STORAGE_KEY_LOCK_IDLE_MINUTES]: Math.min(60, Math.max(1, Number(payload.idleLockMinutes) || 5)),
+      "pass.lock.backgroundDelaySeconds": Math.min(3600, Math.max(0, Number(payload.backgroundLockDelaySeconds) || 0))
+    });
+    const now = Date.now();
+    await chrome.storage.session.set({ [STORAGE_KEY_LOCK_UNLOCKED_AT]: now, [STORAGE_KEY_LOCK_LAST_ACTIVITY]: now });
+    await broadcastLockState(false);
+    return { ok: true };
   }
   async function unlockBackground(rawPassword) {
     const password = String(rawPassword || "");
@@ -3643,6 +3808,14 @@
     ]);
     const credential = normalizeLockMasterCredential(stored[STORAGE_KEY_LOCK_MASTER_CREDENTIAL]);
     if (!stored[STORAGE_KEY_LOCK_ENABLED] || !credential) {
+      const legacy = await chrome.storage.local.get(["pass.web.workspace.lock.v1"]);
+      const old = legacy["pass.web.workspace.lock.v1"];
+      if (old?.enabled) {
+        const compatible = { version: 2, saltBase64: old.saltBase64, digestBase64: old.verifierBase64, iterations: old.iterations };
+        if (!await verifyLockMasterPassword(compatible, password)) return { ok: false, error: "\u4E3B\u5BC6\u7801\u9519\u8BEF" };
+        await manageWorkspaceLock({ action: "enable", password, confirm: password, lockPolicy: old.lockPolicy, idleLockMinutes: old.idleLockMinutes, backgroundLockDelaySeconds: old.backgroundLockDelaySeconds });
+        return { ok: true, enabled: true, locked: false };
+      }
       return { ok: true, enabled: false, locked: false };
     }
     if (!password || !await verifyLockMasterPassword(credential, password)) {
@@ -3731,9 +3904,11 @@
   }
   async function broadcastLockState(locked) {
     try {
-      await chrome.runtime.sendMessage({
+      const notification = chrome.runtime.sendMessage({
         type: LOCK_STATE_CHANGED_MESSAGE,
         payload: { locked: Boolean(locked) }
+      });
+      if (notification?.catch) notification.catch(() => {
       });
     } catch {
     }

@@ -1,9 +1,11 @@
 {
   "manifest_version": 3,
-  "content_security_policy": { "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
   "name": "Pass",
   "description": "Password manager extension with device name, domain alias groups, autofill, and encrypted local vault.",
-  "version": "2.2.7",
+  "version": "2.2.8",
   "permissions": [
     "storage",
     "alarms",

@@ -40,6 +40,10 @@ globalThis.chrome = {
     lastError: null,
     sendMessage(message, callback) {
       backgroundMessages.push(message);
+      if (message.type === "PASS_WORKSPACE_READ") return callback({ ok: true, value: structuredClone(storage.get(message.payload.key) || null) });
+      if (message.type === "PASS_WORKSPACE_WRITE") {
+        storage.set(message.payload.key, structuredClone(message.payload.value));
+      }
       if (message?.type === "PASS_SYNC_OUTBOX_STATUS") {
         callback({ ok: true, items: [{ sourceKey: "server|https://sync.example", attempts: 2, status: "pendingRetry" }] });
         return;

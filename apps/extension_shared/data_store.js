@@ -41,6 +41,13 @@ const DATA_KEY_WRAP_AAD = "pass.data.encryptionKey.v4";
 const DATA_KEY_WRAP_VERSION = 4;
 const DATA_KEY_WRAP_KDF = "PBKDF2-SHA-256";
 const DATA_KEY_WRAP_SALT_BYTES = 16;
+const WORKSPACE_KEYS = [
+  "pass.web.workspace.bridge.v1", "pass.web.workspace.prefs.v1",
+  "pass.web.workspace.sync.v1", "pass.web.workspace.provision.v1",
+];
+const WORKSPACE_RAW_KEY = "pass.web.workspace.bridge.dataKey.v1";
+const WORKSPACE_LEGACY_LOCK = "pass.web.workspace.lock.v1";
+const WORKSPACE_BACKUP_KEY = "pass.web.workspace.protectionBackup.v2";
 export const STORAGE_KEY_DATA_BUMP = "pass.data.bump.v1";
 
 let dbPromise = null;
@@ -336,12 +343,16 @@ export async function unlockDataEncryption(password, rawCredential) {
       rawKey = sessionExistingKey;
     } else {
       const legacy = base64ToBytes(stored[STORAGE_KEY_ENCRYPTION_KEY]);
+      if (legacy.length !== 32 && await hasEncryptedCollections()) {
+        throw new Error("本地数据密钥缺失，拒绝生成替代密钥");
+      }
       rawKey = legacy.length === 32 ? legacy : crypto.getRandomValues(new Uint8Array(32));
     }
     await storeWrappedDataKey(password, rawKey);
     await chrome.storage.local.remove(STORAGE_KEY_ENCRYPTION_KEY);
   }
   await cacheUnlockedDataKey(rawKey);
+  await migrateWorkspaceProtection();
 }
 
 export async function rewrapDataEncryption(currentPassword, currentCredential, nextPassword, nextCredential) {
@@ -350,7 +361,12 @@ export async function rewrapDataEncryption(currentPassword, currentCredential, n
   const rawKey = base64ToBytes(session[STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
   if (rawKey.length !== 32) throw new Error("无法读取已解锁的数据密钥");
   normalizeCredential(nextCredential);
-  await storeWrappedDataKey(nextPassword, rawKey);
+  const wrapped = await createWrappedDataKey(nextPassword, rawKey);
+  // 认证凭据与密钥包装一次提交，避免新包装落盘后仍留下旧密码验证器。
+  await chrome.storage.local.set({
+    [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: wrapped,
+    "pass.lock.masterCredential.v1": nextCredential,
+  });
 }
 
 export async function lockDataEncryption() {
@@ -360,16 +376,73 @@ export async function lockDataEncryption() {
 }
 
 export async function disableDataEncryption(password, rawCredential) {
-  // Development builds still allow removing the master-password gate, but the
-  // raw data key must stay available only while the browser session is alive.
-  // On next cold start the operator must re-enable lock or re-import data.
+  // 用户明确关闭主密码保护后保留原数据密钥，冷启动不能生成替代密钥。
   await unlockDataEncryption(password, rawCredential);
   const session = await chrome.storage.session.get([STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
   const rawKey = base64ToBytes(session[STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
   if (rawKey.length !== 32) throw new Error("无法读取已解锁的数据密钥");
-  await chrome.storage.local.remove([STORAGE_KEY_WRAPPED_ENCRYPTION_KEY, STORAGE_KEY_ENCRYPTION_KEY]);
+  await chrome.storage.local.set({ [STORAGE_KEY_ENCRYPTION_KEY]: bytesToBase64(rawKey) });
+  await chrome.storage.local.remove(STORAGE_KEY_WRAPPED_ENCRYPTION_KEY);
   unlockedEncryptionKey = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
   await chrome.storage.session.set({ [STORAGE_KEY_SESSION_ENCRYPTION_KEY]: bytesToBase64(rawKey) });
+}
+
+async function encodeWorkspaceValue(key, value) {
+  const cryptoKey = await loadOrCreateEncryptionKey();
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const plain = new TextEncoder().encode(JSON.stringify(value));
+  try {
+    const ciphertext = await crypto.subtle.encrypt({
+      name: "AES-GCM", iv: nonce, additionalData: new TextEncoder().encode(key),
+    }, cryptoKey, plain);
+    return { version: 2, nonceBase64: bytesToBase64(nonce), ciphertextBase64: bytesToBase64(new Uint8Array(ciphertext)) };
+  } finally {
+    plain.fill(0);
+  }
+}
+
+async function decodeWorkspaceValue(key, value, legacyRawKey) {
+  if (!value?.ciphertextBase64 || !value?.nonceBase64) return value;
+  const modern = Number(value.version) === 2;
+  const cryptoKey = modern ? await loadOrCreateEncryptionKey()
+    : await crypto.subtle.importKey("raw", legacyRawKey, "AES-GCM", false, ["decrypt"]);
+  const plain = new Uint8Array(await crypto.subtle.decrypt({
+    name: "AES-GCM", iv: base64ToBytes(value.nonceBase64),
+    additionalData: new TextEncoder().encode(modern ? key : WORKSPACE_KEYS[0]),
+  }, cryptoKey, base64ToBytes(value.ciphertextBase64)));
+  try { return JSON.parse(new TextDecoder().decode(plain)); } finally { plain.fill(0); }
+}
+
+// 四份工作区密文和加密恢复点一次写入；确认成功后才删除旧裸密钥。
+export async function migrateWorkspaceProtection() {
+  const stored = await chrome.storage.local.get([...WORKSPACE_KEYS, WORKSPACE_RAW_KEY, WORKSPACE_LEGACY_LOCK]);
+  const legacyRaw = base64ToBytes(stored[WORKSPACE_RAW_KEY]);
+  const updates = {};
+  for (const key of WORKSPACE_KEYS) {
+    if (stored[key] === undefined || Number(stored[key]?.version) === 2) continue;
+    const plain = await decodeWorkspaceValue(key, stored[key], legacyRaw);
+    updates[key] = await encodeWorkspaceValue(key, plain);
+  }
+  if (Object.keys(updates).length) {
+    updates[WORKSPACE_BACKUP_KEY] = await encodeWorkspaceValue(WORKSPACE_BACKUP_KEY, stored);
+    await chrome.storage.local.set(updates);
+  }
+  // 损坏或错误密钥会在上面中止，不能删除唯一恢复依据。
+  await chrome.storage.local.remove([WORKSPACE_RAW_KEY, WORKSPACE_LEGACY_LOCK]);
+  legacyRaw.fill(0);
+}
+
+export async function readWorkspaceValue(key) {
+  if (!WORKSPACE_KEYS.includes(key)) throw new Error("工作区键不允许");
+  await migrateWorkspaceProtection();
+  const stored = await chrome.storage.local.get([key]);
+  return stored[key] === undefined ? null : decodeWorkspaceValue(key, stored[key]);
+}
+
+export async function writeWorkspaceValue(key, value) {
+  if (!WORKSPACE_KEYS.includes(key)) throw new Error("工作区键不允许");
+  await migrateWorkspaceProtection();
+  await chrome.storage.local.set({ [key]: await encodeWorkspaceValue(key, value) });
 }
 
 async function deriveWrappingKey(password, saltBytes, iterations) {
@@ -468,7 +541,7 @@ async function unwrapDataKey(password, wrapped) {
   return rawKey;
 }
 
-async function storeWrappedDataKey(password, rawKey) {
+async function createWrappedDataKey(password, rawKey) {
   const wrapSalt = crypto.getRandomValues(new Uint8Array(DATA_KEY_WRAP_SALT_BYTES));
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const wrappingKey = await deriveWrappingKey(password, wrapSalt, LOCK_PBKDF2_ITERATIONS);
@@ -477,16 +550,18 @@ async function storeWrappedDataKey(password, rawKey) {
     wrappingKey,
     rawKey
   );
-  await chrome.storage.local.set({
-    [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: {
+  return {
       version: DATA_KEY_WRAP_VERSION,
       kdf: DATA_KEY_WRAP_KDF,
       iterations: LOCK_PBKDF2_ITERATIONS,
       wrapSaltBase64: bytesToBase64(wrapSalt),
       nonceBase64: bytesToBase64(nonce),
       ciphertextBase64: bytesToBase64(new Uint8Array(ciphertext)),
-    },
-  });
+  };
+}
+
+async function storeWrappedDataKey(password, rawKey) {
+  await chrome.storage.local.set({ [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: await createWrappedDataKey(password, rawKey) });
 }
 
 async function cacheUnlockedDataKey(rawKey) {

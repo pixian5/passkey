@@ -12,16 +12,12 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
  */
 (() => {
   const STORAGE_KEY = "pass.web.workspace.bridge.v1";
-  const DATA_KEY = "pass.web.workspace.bridge.dataKey.v1";
   const PREFS_KEY = "pass.web.workspace.prefs.v1";
   const SYNC_KEY = "pass.web.workspace.sync.v1";
-  const LOCK_KEY = "pass.web.workspace.lock.v1";
   const PROVISION_KEY = "pass.web.workspace.provision.v1";
   const MAX_HISTORY = 100;
   const MAX_SNAPSHOTS = 20;
-  const LOCK_PBKDF2_ITERATIONS = 310000;
   let storePromise;
-  let dataKeyPromise;
 
   const clone = (value) => {
     try { return JSON.parse(JSON.stringify(value)); } catch (_) { return value; }
@@ -204,44 +200,17 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
   };
   const bytesToBase64Early = (bytes) => btoa(bytesToBinary(bytes));
   const base64ToBytesEarly = (value) => { try { return Uint8Array.from(atob(String(value || "")), (char) => char.charCodeAt(0)); } catch (_) { return new Uint8Array(); } };
-  const loadDataKey = async ({ createIfMissing = true } = {}) => {
-    if (dataKeyPromise) return dataKeyPromise;
-    dataKeyPromise = (async () => {
-      const lockState = await getLock();
-      if (lockState.enabled && lockState.locked) throw new Error("应用已锁定，请先解锁");
-      const result = await chrome.storage.local.get([DATA_KEY]);
-      let raw = base64ToBytesEarly(result?.[DATA_KEY]);
-      if (raw.length !== 32) {
-        if (!createIfMissing) {
-          throw new Error("Chrome 扩展数据密钥缺失，原数据未覆盖；请重新加载扩展或导入备份");
-        }
-        raw = crypto.getRandomValues(new Uint8Array(32));
-        await chrome.storage.local.set({ [DATA_KEY]: bytesToBase64Early(raw) });
-      }
-      return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
-    })().catch((error) => {
-      dataKeyPromise = null;
-      throw error;
-    });
-    return dataKeyPromise;
-  };
-  const decryptStore = async (raw) => {
-    if (!raw?.ciphertextBase64 || !raw?.nonceBase64) return raw;
-    const key = await loadDataKey({ createIfMissing: false });
-    const plaintext = await crypto.subtle.decrypt({ name: "AES-GCM", iv: base64ToBytesEarly(raw.nonceBase64), additionalData: new TextEncoder().encode(STORAGE_KEY) }, key, base64ToBytesEarly(raw.ciphertextBase64));
-    return JSON.parse(new TextDecoder().decode(plaintext));
-  };
-  const encryptStore = async (value) => {
-    const key = await loadDataKey();
-    const nonce = crypto.getRandomValues(new Uint8Array(12));
-    const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: new TextEncoder().encode(STORAGE_KEY) }, key, new TextEncoder().encode(JSON.stringify(value)));
-    return { version: 1, nonceBase64: bytesToBase64Early(nonce), ciphertextBase64: bytesToBase64Early(new Uint8Array(ciphertext)) };
-  };
+  // 工作区密钥由后台保护，管理页不再读取或缓存裸密钥。
+  const readWorkspace = async (key) => (await sendBackgroundMessage({
+    type: "PASS_WORKSPACE_READ", payload: { key },
+  })).value;
+  const writeWorkspace = async (key, value) => sendBackgroundMessage({
+    type: "PASS_WORKSPACE_WRITE", payload: { key, value },
+  });
   const loadStore = async () => {
     if (storePromise) return storePromise;
     storePromise = (async () => {
-      const result = await chrome.storage.local.get([STORAGE_KEY]);
-      const raw = await decryptStore(result?.[STORAGE_KEY]);
+      const raw = await readWorkspace(STORAGE_KEY);
       if (raw?.data) {
         const store = {
           data: normalizeData(raw.data),
@@ -260,7 +229,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
   const persist = async (store, changedBusiness = true) => {
     if (changedBusiness) store.revision = (Number(store.revision) || 0) + 1;
     const snapshot = clone(store);
-    await chrome.storage.local.set({ [STORAGE_KEY]: await encryptStore(snapshot) });
+    await writeWorkspace(STORAGE_KEY, snapshot);
     await syncWebBridgeData(snapshot.data);
   };
 
@@ -322,6 +291,12 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
 
   if (typeof globalThis.chrome?.runtime?.onMessage?.addListener === "function") {
     globalThis.chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (message?.type === "PASS_LOCK_STATE_CHANGED") {
+        storePromise = null;
+        // 只派发状态变化，不把账号或密钥带到页面事件。
+        globalThis.dispatchEvent?.(new Event("pass-extension-lock-changed"));
+        return false;
+      }
       if (message?.type !== "PASS_WEB_BRIDGE_DATA_CHANGED") return false;
       const run = serialized(async () => {
         const store = await loadStore();
@@ -613,64 +588,48 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
   };
 
   const getPrefs = async () => {
-    const result = await chrome.storage.local.get([PREFS_KEY]);
-    const stored = result?.[PREFS_KEY];
-    const decoded = await decryptStore(stored).catch(() => null);
-    const prefs = decoded?.uiPrefs || (decoded && !decoded.ciphertextBase64 ? decoded : null);
+    const decoded = await readWorkspace(PREFS_KEY);
+    const prefs = decoded?.uiPrefs || decoded;
     const normalized = { ...{
       fontFamily: "系统默认", textFontSize: 14, buttonFontSize: 13, toastDurationSeconds: 2.5,
       showPasswordsGlobally: false, exportDirectory: "", autoSyncIntervalMinutes: 0,
       previousEncryptionKey: "", webdavEnabled: false, webdavBaseUrl: "", webdavRemotePath: "pass-sync-bundle-v2.json",
       webdavUsername: "", webdavPassword: "", syncPrimarySource: "selfHosted",
     }, ...(prefs || {}) };
-    if (prefs && stored && !stored.ciphertextBase64) await savePrefs(normalized);
     return normalized;
   };
   const savePrefs = async (prefs) => {
-    await chrome.storage.local.set({ [PREFS_KEY]: await encryptStore({ uiPrefs: clone(prefs) }) });
+    await writeWorkspace(PREFS_KEY, { uiPrefs: clone(prefs) });
     return prefs;
   };
   const syncDefault = () => ({ enabled: false, baseUrl: "", authToken: "", encryptionKey: "", mode: "merge" });
   const getSync = async () => {
-    const result = await chrome.storage.local.get([SYNC_KEY]);
-    const stored = result?.[SYNC_KEY];
-    const decoded = await decryptStore(stored).catch(() => null);
-    const settings = decoded?.syncSettings || (decoded && !decoded.ciphertextBase64 ? decoded : null);
+    const decoded = await readWorkspace(SYNC_KEY);
+    const settings = decoded?.syncSettings || decoded;
     const normalized = { ...syncDefault(), ...(settings || {}) };
-    if (settings && stored && !stored.ciphertextBase64) await saveSync(normalized);
     return normalized;
   };
   const saveSync = async (settings) => {
-    await chrome.storage.local.set({ [SYNC_KEY]: await encryptStore({ syncSettings: clone(settings) }) });
+    await writeWorkspace(SYNC_KEY, { syncSettings: clone(settings) });
     return settings;
   };
-  const lockDefault = () => ({ enabled: false, locked: false, lockPolicy: "onceUntilQuit", idleLockMinutes: 5, preferBiometrics: false, backgroundLockDelaySeconds: 60, biometricReady: false, saltBase64: "", verifierBase64: "", iterations: LOCK_PBKDF2_ITERATIONS, lastActivityAtMs: 0 });
   const getLock = async () => {
-    const result = await chrome.storage.local.get([LOCK_KEY]);
-    return { ...lockDefault(), ...(result?.[LOCK_KEY] || {}) };
+    const response = await sendBackgroundMessage({ type: "PASS_LOCK_STATUS" });
+    return {
+      enabled: Boolean(response.enabled), locked: Boolean(response.locked),
+      hasPassword: Boolean(response.enabled), lockPolicy: response.lockPolicy || "onceUntilQuit",
+      idleLockMinutes: Number(response.idleLockMinutes) || 5,
+      backgroundLockDelaySeconds: Number(response.backgroundLockDelaySeconds) || 60,
+      preferBiometrics: false, biometricReady: false,
+    };
   };
-  const deriveLockVerifier = async (password, saltBase64, iterations = LOCK_PBKDF2_ITERATIONS) => {
-    const passwordKey = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(password)), "PBKDF2", false, ["deriveBits"]);
-    const salt = base64ToBytesEarly(saltBase64);
-    const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations: Math.max(1, Number(iterations) || LOCK_PBKDF2_ITERATIONS), hash: "SHA-256" }, passwordKey, 256);
-    return new Uint8Array(bits);
+  const manageLock = async (action, args) => {
+    await sendBackgroundMessage({ type: "PASS_WORKSPACE_LOCK_MANAGE", payload: { action, ...args } });
+    storePromise = null;
+    return getLock();
   };
-  const equalBytes = (left, right) => left.length === right.length && left.every((value, index) => value === right[index]);
-  const verifyLockPassword = async (lock, password) => {
-    if (!lock.enabled || !lock.saltBase64 || !lock.verifierBase64) throw new Error("应用锁未启用");
-    const actual = await deriveLockVerifier(password, lock.saltBase64, lock.iterations);
-    if (!equalBytes(actual, base64ToBytesEarly(lock.verifierBase64))) throw new Error("主密码错误");
-  };
-  const refreshLock = async () => {
-    const lock = await getLock();
-    if (lock.enabled && !lock.locked && lock.lockPolicy === "idleTimeout" && Number(lock.idleLockMinutes) > 0 && now() - Number(lock.lastActivityAtMs || 0) >= Number(lock.idleLockMinutes) * 60000) {
-      lock.locked = true;
-      await saveJsonKey(LOCK_KEY, lock);
-    }
-    return lock;
-  };
+  const refreshLock = getLock;
   const lockExemptCommands = new Set(["health_check", "get_lock_state", "get_sync_settings", "lock_enable", "lock_unlock", "lock_unlock_biometric", "lock_biometric_available", "lock_touch"]);
-  const saveJsonKey = async (key, value) => { await chrome.storage.local.set({ [key]: clone(value) }); return value; };
 
 
   const accountInFolder = (account, folderId) => (account.folderIds || []).some((id) => sameId(id, folderId));
@@ -704,8 +663,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       throw new Error("应用已锁定，请先解锁");
     }
     if (lock.enabled && !lock.locked && !lockExemptCommands.has(command)) {
-      lock.lastActivityAtMs = now();
-      await saveJsonKey(LOCK_KEY, lock);
+      await sendBackgroundMessage({ type: "PASS_LOCK_ACTIVITY" });
     }
     const store = lockExemptCommands.has(command) ? null : await loadStore();
     switch (command) {
@@ -726,7 +684,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
         await syncBackgroundConfig();
         return saved;
       }
-      case "get_sync_settings": { const settings = await getSync(); return lock.enabled && lock.locked ? { ...settings, authToken: "", encryptionKey: "" } : settings; }
+      case "get_sync_settings": return lock.enabled && lock.locked ? syncDefault() : getSync();
       case "set_sync_settings": {
         const saved = await saveSync({ ...(await getSync()), ...(args.settings || {}) });
         await syncBackgroundConfig();
@@ -743,14 +701,14 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       case "set_device_name": return mutate("修改设备名称", (data) => { data.deviceName = text(args.deviceName); return data.deviceName; });
       case "get_lock_state": return getLock();
       case "lock_biometric_available": return false;
-      case "lock_touch": { const current = await getLock(); if (current.enabled && !current.locked) { current.lastActivityAtMs = now(); await saveJsonKey(LOCK_KEY, current); } return true; }
-      case "lock_now": return saveJsonKey(LOCK_KEY, { ...(await getLock()), locked: true });
-      case "lock_unlock": { const current = await getLock(); if (!current.enabled) return current; await verifyLockPassword(current, args.password); current.locked = false; current.lastActivityAtMs = now(); return saveJsonKey(LOCK_KEY, current); }
+      case "lock_touch": await sendBackgroundMessage({ type: "PASS_LOCK_ACTIVITY" }); return true;
+      case "lock_now": await sendBackgroundMessage({ type: "PASS_LOCK_NOW" }); storePromise = null; return getLock();
+      case "lock_unlock": await sendBackgroundMessage({ type: "PASS_LOCK_UNLOCK", payload: { password: args.password } }); storePromise = null; return getLock();
       case "lock_unlock_biometric": throw new Error("Chrome 扩展不提供系统指纹解锁");
-      case "lock_enable": { const existing = await getLock(); if (existing.enabled) throw new Error("应用锁已启用，请先关闭后再设置新的主密码"); const password = String(args.password || ""); const confirm = String(args.confirm || ""); if (!password.trim()) throw new Error("请输入主密码"); if (password !== confirm) throw new Error("两次输入的主密码不一致"); const salt = crypto.getRandomValues(new Uint8Array(16)); const verifier = await deriveLockVerifier(password, bytesToBase64Early(salt)); const next = { ...existing, enabled: true, locked: false, lockPolicy: args.lockPolicy || "onceUntilQuit", idleLockMinutes: Number(args.idleLockMinutes || 5), preferBiometrics: false, biometricReady: false, saltBase64: bytesToBase64Early(salt), verifierBase64: bytesToBase64Early(verifier), iterations: LOCK_PBKDF2_ITERATIONS, lastActivityAtMs: now() }; return saveJsonKey(LOCK_KEY, next); }
-      case "lock_disable": { const current = await getLock(); await verifyLockPassword(current, args.password); return saveJsonKey(LOCK_KEY, lockDefault()); }
-      case "lock_save_preferences": { const current = await getLock(); if (!current.enabled) throw new Error("应用锁未启用"); return saveJsonKey(LOCK_KEY, { ...current, lockPolicy: args.lockPolicy || "onceUntilQuit", idleLockMinutes: Number(args.idleLockMinutes || 5), backgroundLockDelaySeconds: Number(args.backgroundLockDelaySeconds || 60), preferBiometrics: false, lastActivityAtMs: now() }); }
-      case "lock_change_password": { const current = await getLock(); await verifyLockPassword(current, args.oldPassword); const password = String(args.newPassword || ""); if (!password.trim()) throw new Error("请输入新主密码"); if (password !== String(args.confirm || "")) throw new Error("两次输入的新主密码不一致"); const salt = crypto.getRandomValues(new Uint8Array(16)); const verifier = await deriveLockVerifier(password, bytesToBase64Early(salt)); return saveJsonKey(LOCK_KEY, { ...current, saltBase64: bytesToBase64Early(salt), verifierBase64: bytesToBase64Early(verifier), iterations: LOCK_PBKDF2_ITERATIONS, locked: false, lastActivityAtMs: now() }); }
+      case "lock_enable": return manageLock("enable", args);
+      case "lock_disable": return manageLock("disable", args);
+      case "lock_save_preferences": return manageLock("preferences", args);
+      case "lock_change_password": return manageLock("change", { password: args.oldPassword, nextPassword: args.newPassword, confirm: args.confirm });
       case "get_undo_status": { const entry = store.undo.at(-1); return entry ? { title: entry.title, createdAtMs: entry.createdAtMs } : null; }
       case "get_redo_status": { const entry = store.redo.at(-1); return entry ? { title: entry.title, createdAtMs: entry.createdAtMs } : null; }
       case "get_operation_history": return [...store.undo.map((entry) => ({ ...entry, stack: "undo" })), ...store.redo.map((entry) => ({ ...entry, stack: "redo" }))].sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, MAX_HISTORY);
@@ -855,8 +813,8 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       };
       case "sync_key_id": return syncKeyId(args.key);
       case "generate_sync_encryption_key": { const bytes = crypto.getRandomValues(new Uint8Array(32)); return bytesToBase64(bytes).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", ""); }
-      case "save_provision_draft": { const draft = clone(args.draft || {}); await chrome.storage.local.set({ [PROVISION_KEY]: await encryptStore({ provisionDraft: draft }) }); return draft; }
-      case "get_provision_draft": { const result = await chrome.storage.local.get([PROVISION_KEY]); const stored = result?.[PROVISION_KEY]; const decoded = await decryptStore(stored).catch(() => null); const draft = decoded?.provisionDraft || (decoded && !decoded.ciphertextBase64 ? decoded : {}); if (draft && stored && !stored.ciphertextBase64) await chrome.storage.local.set({ [PROVISION_KEY]: await encryptStore({ provisionDraft: clone(draft) }) }); return draft || {}; }
+      case "save_provision_draft": { const draft = clone(args.draft || {}); await writeWorkspace(PROVISION_KEY, { provisionDraft: draft }); return draft; }
+      case "get_provision_draft": { const decoded = await readWorkspace(PROVISION_KEY); return decoded?.provisionDraft || decoded || {}; }
       case "get_ssh_credential": return {};
       case "save_ssh_credential_cmd": return true;
       case "verify_sync_endpoint": {

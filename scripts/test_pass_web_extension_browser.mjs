@@ -220,6 +220,72 @@ try {
   assert.equal((await syncRequest("/v2/sync/state")).keyId, newKeyId);
   assert.deepEqual(errors, []);
   console.log("PASS_EXTENSION_KEY_ROTATION_OK");
+
+  // 新管理页和后台共用同一保护边界，锁定后不能保留明文视图或读缓存。
+  const master = " synthetic extension master ";
+  await ext(reopened, "lock_enable", { password: master, confirm: master, lockPolicy: "onceUntilQuit" });
+  const protectedState = await ext(reopened, "get_app_state");
+  const encryptedStorage = await reopened.evaluate(() => chrome.storage.local.get(null));
+  assert.equal(encryptedStorage["pass.web.workspace.bridge.dataKey.v1"], undefined);
+  assert.equal(encryptedStorage["pass.data.encryptionKey.v1"], undefined);
+  assert.equal(encryptedStorage["pass.web.workspace.bridge.v1"].version, 2);
+  assert.equal(encryptedStorage["pass.data.wrappedEncryptionKey.v2"].version, 4);
+  assert.ok(!JSON.stringify(encryptedStorage).includes("synthetic-order"));
+  await ext(reopened, "lock_now");
+  await reopened.locator("#lockOverlay").waitFor({ state: "visible" });
+  await assert.rejects(() => ext(reopened, "get_app_state"), /锁定/);
+  await assert.rejects(() => ext(reopened, "lock_unlock", { password: master.trim() }), /主密码/);
+  assert.equal((await ext(reopened, "get_sync_settings")).authToken, "");
+  await ext(reopened, "lock_unlock", { password: master });
+  assert.equal((await ext(reopened, "get_app_state")).activeAccounts.length, protectedState.activeAccounts.length);
+  const newMaster = " synthetic changed master ";
+  await ext(reopened, "lock_change_password", { oldPassword: master, newPassword: newMaster, confirm: newMaster });
+  await ext(reopened, "lock_now");
+  await assert.rejects(() => ext(reopened, "lock_unlock", { password: master }), /主密码/);
+  await ext(reopened, "lock_unlock", { password: newMaster });
+  await merge(reopened);
+  console.log("PASS_EXTENSION_UNIFIED_MASTER_LOCK_OK");
+
+  // 没有会话密钥的新配置复制全部本地密文，必须再次输入主密码。
+  const copiedStorage = await reopened.evaluate(() => chrome.storage.local.get(null));
+  const copyProfile = await mkdtemp(path.join(os.tmpdir(), "pass-extension-copy-"));
+  const copiedContext = await chromium.launchPersistentContext(copyProfile, {
+    channel: "chromium", headless: true,
+    args: ["--disable-extensions-except=" + extension, "--load-extension=" + extension],
+  });
+  try {
+    let copyWorker = copiedContext.serviceWorkers()[0];
+    if (!copyWorker) copyWorker = await copiedContext.waitForEvent("serviceworker");
+    const copyId = new URL(copyWorker.url()).host;
+    const copyPage = await copiedContext.newPage();
+    await copyPage.goto("chrome-extension://" + copyId + "/web-options.html");
+    await copyPage.waitForFunction(() => typeof window.__PASS_EXTENSION_INVOKE__ === "function");
+    await copyPage.evaluate(async (storage) => {
+      await chrome.storage.session.clear();
+      await chrome.storage.local.clear();
+      await chrome.storage.local.set(storage);
+    }, copiedStorage);
+    await copyPage.reload();
+    await copyPage.waitForFunction(() => typeof window.__PASS_EXTENSION_INVOKE__ === "function");
+    assert.equal((await ext(copyPage, "get_lock_state")).locked, true);
+    await assert.rejects(() => ext(copyPage, "get_app_state"), /锁定/);
+    await ext(copyPage, "lock_unlock", { password: newMaster });
+    const restored = await ext(copyPage, "get_app_state");
+    assert.equal(restored.activeAccounts.find((item) => item.recordId === another.recordId).password, "synthetic-order");
+    // 弹窗可以使用后台锁，但不能读取完整管理工作区。
+    const popup = await copiedContext.newPage();
+    await popup.goto("chrome-extension://" + copyId + "/popup.html");
+    const denied = await popup.evaluate(() => chrome.runtime.sendMessage({
+      type: "PASS_WORKSPACE_READ", payload: { key: "pass.web.workspace.bridge.v1" },
+    }));
+    assert.equal(denied.ok, false);
+    assert.match(denied.error, /管理页/);
+  } finally {
+    await copiedContext.close();
+    await rm(copyProfile, { recursive: true, force: true });
+  }
+  console.log("PASS_EXTENSION_COPIED_STORAGE_REQUIRES_MASTER_OK");
+  assert.deepEqual(errors, []);
 } finally {
   await context.close();
   await rm(profile, { recursive: true, force: true });

@@ -42,6 +42,9 @@ import {
   setSyncOutbox,
   setSyncSecrets,
   unlockDataEncryption,
+  migrateWorkspaceProtection,
+  readWorkspaceValue,
+  writeWorkspaceValue,
 } from "./data_store.js";
 import {
   createLockMasterCredential,
@@ -179,9 +182,17 @@ const SENSITIVE_MESSAGE_TYPES = new Set([
   "PASS_SYNC_OUTBOX_CLEAR_INACTIVE",
   "PASS_SYNC_SNAPSHOTS_LIST",
   "PASS_SYNC_SNAPSHOT_RESTORE",
+  "PASS_WORKSPACE_READ",
+  "PASS_WORKSPACE_WRITE",
 ]);
 
 let webBridgeSyncChain = Promise.resolve();
+let workspaceProtectionChain = Promise.resolve();
+const withWorkspaceProtection = (callback) => {
+  const run = workspaceProtectionChain.catch(() => {}).then(callback);
+  workspaceProtectionChain = run.catch(() => {});
+  return run;
+};
 const SYNC_HTTP_TIMEOUT_MS = 30_000;
 
 async function fetchWithSyncTimeout(url, options = {}, stage = "同步请求") {
@@ -965,6 +976,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false, error: "拒绝来自其他扩展或网页的消息" });
       return;
     }
+    if (["PASS_WORKSPACE_READ", "PASS_WORKSPACE_WRITE", "PASS_WORKSPACE_LOCK_MANAGE"].includes(message?.type)) {
+      // 完整工作区与锁配置只允许扩展管理页访问，内容脚本也不能调用。
+      const managementUrl = chrome.runtime.getURL("web-options.html");
+      if (String(sender?.url || "").split(/[?#]/)[0] !== managementUrl) {
+        sendResponse({ ok: false, error: "仅允许扩展管理页访问工作区" });
+        return;
+      }
+    }
     if (SENSITIVE_MESSAGE_TYPES.has(message?.type)) {
       const lockStatus = await getBackgroundLockStatus();
       if (lockStatus.locked) {
@@ -973,14 +992,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
     }
     switch (message?.type) {
+      case "PASS_WORKSPACE_READ":
+        sendResponse(await withWorkspaceProtection(async () => {
+          if ((await getBackgroundLockStatus()).locked) throw new Error("扩展已锁定");
+          return { ok: true, value: await readWorkspaceValue(message.payload?.key) };
+        }));
+        return;
+      case "PASS_WORKSPACE_WRITE":
+        await withWorkspaceProtection(async () => {
+          if ((await getBackgroundLockStatus()).locked) throw new Error("扩展已锁定");
+          await writeWorkspaceValue(message.payload?.key, message.payload?.value);
+        });
+        sendResponse({ ok: true });
+        return;
+      case "PASS_WORKSPACE_LOCK_MANAGE":
+        sendResponse(await withWorkspaceProtection(() => manageWorkspaceLock(message.payload)));
+        return;
       case "PASS_LOCK_STATUS":
         sendResponse(await getBackgroundLockStatus());
         return;
       case "PASS_LOCK_UNLOCK":
-        sendResponse(await unlockBackground(message.payload?.password));
+        sendResponse(await withWorkspaceProtection(() => unlockBackground(message.payload?.password)));
         return;
       case "PASS_LOCK_NOW":
-        await lockBackground();
+        await withWorkspaceProtection(() => lockBackground());
         sendResponse({ ok: true, locked: true });
         return;
       case "PASS_LOCK_CONFIGURE_DATA":
@@ -1076,10 +1111,15 @@ async function getBackgroundLockStatus() {
     STORAGE_KEY_LOCK_POLICY,
     STORAGE_KEY_LOCK_IDLE_MINUTES,
     STORAGE_KEY_LOCK_MASTER_CREDENTIAL,
+    "pass.lock.backgroundDelaySeconds",
   ]);
   const enabled = Boolean(settings[STORAGE_KEY_LOCK_ENABLED])
     && Boolean(normalizeLockMasterCredential(settings[STORAGE_KEY_LOCK_MASTER_CREDENTIAL]));
-  if (!enabled) return { ok: true, enabled: false, locked: false };
+  if (!enabled) {
+    const legacy = await chrome.storage.local.get(["pass.web.workspace.lock.v1"]);
+    if (legacy["pass.web.workspace.lock.v1"]?.enabled) return { ok: true, enabled: true, locked: true, legacyWorkspace: true };
+    return { ok: true, enabled: false, locked: false };
+  }
 
   const session = await chrome.storage.session.get([
     STORAGE_KEY_LOCK_UNLOCKED_AT,
@@ -1093,7 +1133,54 @@ async function getBackgroundLockStatus() {
     locked = Date.now() - lastActivityAtMs >= idleMinutes * 60 * 1000;
     if (locked) await lockBackground();
   }
-  return { ok: true, enabled: true, locked };
+  return {
+    ok: true, enabled: true, locked, lockPolicy: settings[STORAGE_KEY_LOCK_POLICY],
+    idleLockMinutes: settings[STORAGE_KEY_LOCK_IDLE_MINUTES],
+    backgroundLockDelaySeconds: settings["pass.lock.backgroundDelaySeconds"],
+  };
+}
+
+async function manageWorkspaceLock(payload) {
+  const action = String(payload?.action || "");
+  const stored = await chrome.storage.local.get([STORAGE_KEY_LOCK_ENABLED, STORAGE_KEY_LOCK_MASTER_CREDENTIAL]);
+  const credential = normalizeLockMasterCredential(stored[STORAGE_KEY_LOCK_MASTER_CREDENTIAL]);
+  const password = String(payload?.password || "");
+  if (action === "enable") {
+    if (stored[STORAGE_KEY_LOCK_ENABLED] && credential) throw new Error("应用锁已启用");
+    if (!password || password !== String(payload?.confirm || "")) throw new Error("两次主密码不一致或为空");
+    const legacy = (await chrome.storage.local.get(["pass.web.workspace.lock.v1"]))["pass.web.workspace.lock.v1"];
+    if (legacy?.enabled && !await verifyLockMasterPassword({
+      version: 2, saltBase64: legacy.saltBase64, digestBase64: legacy.verifierBase64, iterations: legacy.iterations,
+    }, password)) throw new Error("旧工作区主密码错误，拒绝迁移");
+    const next = await createLockMasterCredential(password);
+    // 先迁移并备份工作区，再用已有数据密钥建立主密码保护。
+    await migrateWorkspaceProtection();
+    await unlockDataEncryption(password, next);
+    await chrome.storage.local.set({ [STORAGE_KEY_LOCK_MASTER_CREDENTIAL]: next, [STORAGE_KEY_LOCK_ENABLED]: true });
+  } else {
+    if (action === "preferences") {
+      if ((await getBackgroundLockStatus()).locked) throw new Error("扩展已锁定");
+    } else if (!credential || !await verifyLockMasterPassword(credential, password)) throw new Error("主密码错误");
+    if (action === "disable") {
+      await disableDataEncryption(password, credential);
+      await chrome.storage.local.set({ [STORAGE_KEY_LOCK_ENABLED]: false });
+    } else if (action === "change") {
+      const nextPassword = String(payload?.nextPassword || "");
+      if (!nextPassword || nextPassword !== String(payload?.confirm || "")) throw new Error("两次主密码不一致或为空");
+      const next = await createLockMasterCredential(nextPassword);
+      await rewrapDataEncryption(password, credential, nextPassword, next);
+      await chrome.storage.local.set({ [STORAGE_KEY_LOCK_MASTER_CREDENTIAL]: next });
+    } else if (action !== "preferences") throw new Error("未知锁操作");
+  }
+  if (payload?.lockPolicy) await chrome.storage.local.set({
+    [STORAGE_KEY_LOCK_POLICY]: String(payload.lockPolicy),
+    [STORAGE_KEY_LOCK_IDLE_MINUTES]: Math.min(60, Math.max(1, Number(payload.idleLockMinutes) || 5)),
+    "pass.lock.backgroundDelaySeconds": Math.min(3600, Math.max(0, Number(payload.backgroundLockDelaySeconds) || 0)),
+  });
+  const now = Date.now();
+  await chrome.storage.session.set({ [STORAGE_KEY_LOCK_UNLOCKED_AT]: now, [STORAGE_KEY_LOCK_LAST_ACTIVITY]: now });
+  await broadcastLockState(false);
+  return { ok: true };
 }
 
 async function unlockBackground(rawPassword) {
@@ -1104,6 +1191,14 @@ async function unlockBackground(rawPassword) {
   ]);
   const credential = normalizeLockMasterCredential(stored[STORAGE_KEY_LOCK_MASTER_CREDENTIAL]);
   if (!stored[STORAGE_KEY_LOCK_ENABLED] || !credential) {
+    const legacy = await chrome.storage.local.get(["pass.web.workspace.lock.v1"]);
+    const old = legacy["pass.web.workspace.lock.v1"];
+    if (old?.enabled) {
+      const compatible = { version: 2, saltBase64: old.saltBase64, digestBase64: old.verifierBase64, iterations: old.iterations };
+      if (!await verifyLockMasterPassword(compatible, password)) return { ok: false, error: "主密码错误" };
+      await manageWorkspaceLock({ action: "enable", password, confirm: password, lockPolicy: old.lockPolicy, idleLockMinutes: old.idleLockMinutes, backgroundLockDelaySeconds: old.backgroundLockDelaySeconds });
+      return { ok: true, enabled: true, locked: false };
+    }
     return { ok: true, enabled: false, locked: false };
   }
   if (!password || !(await verifyLockMasterPassword(credential, password))) {
@@ -1199,10 +1294,12 @@ async function registerBackgroundLockActivity() {
 
 async function broadcastLockState(locked) {
   try {
-    await chrome.runtime.sendMessage({
+    // 通知不能等待页面回执，否则页面回读后台锁时与保护队列互相等待。
+    const notification = chrome.runtime.sendMessage({
       type: LOCK_STATE_CHANGED_MESSAGE,
       payload: { locked: Boolean(locked) },
     });
+    if (notification?.catch) notification.catch(() => {});
   } catch {
     // The background worker can be the only extension context.
   }
