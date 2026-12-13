@@ -1,11 +1,6 @@
 name: Deploy Sync Server
 
 on:
-  push:
-    branches: [master]
-    paths:
-      - "apps/sync_server_ubuntu/**"
-      - ".github/workflows/deploy-sync-server.yml"
   workflow_dispatch:
 
 jobs:

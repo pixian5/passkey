@@ -5,16 +5,6 @@ permissions:
   packages: write
 
 on:
-  push:
-    branches: [master]
-    paths:
-      - "apps/pass-web/**"
-      - "apps/codex-tauri/index.html"
-      - "apps/codex-tauri/src/**"
-      - "core/pass_core/crates/**"
-      - "scripts/test_pass_web_container_lifecycle.sh"
-      - ".github/actionlint.yaml"
-      - ".github/workflows/deploy-pass-web.yml"
   workflow_dispatch:
 
 jobs:
