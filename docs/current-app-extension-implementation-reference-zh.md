@@ -129,7 +129,7 @@
 
 Docker Web 和 Tauri 都对数据目录持有内核排他锁，第二写进程会被拒绝，异常终止后由内核释放。不要删除锁文件绕过单实例。账号编辑表单保存固定打开时的业务版本，冲突保留输入；设置变化和等价回显不增加业务版本。
 
-Chrome 后台 Service Worker 的 `chrome.storage.session` 锁记录是唯一权威状态。popup 与管理页只订阅 `PASS_LOCK_STATE_CHANGED`：收到锁定事件后先禁用交互、清除会话数据密钥，再清除账号、历史与同步密钥输入；即使会话存储删除失败，页面内存仍必须清空。连续锁定/解锁通知在每个页面内串行处理，解锁不能越过尚未完成的锁定清理。收到解锁事件后重新从加密存储加载。页面可请求“立即锁定”，但不能自行把状态改为已解锁。
+Chrome 后台 Service Worker（后台工作进程）、popup（弹窗）和旧共享设置页使用 `chrome.storage.session` 裁决锁状态；这些页面订阅 `PASS_LOCK_STATE_CHANGED`，依序清除密钥与业务视图。新版 `extension-bridge.js` 管理页仍有独立锁记录，未订阅该锁通知，工作区数据密钥仍以 Base64（字节编码）存入本地。因此后台锁及密钥包装不能扩展解释为整个 Chrome 管理工作区都由主密码保护。[复核依据](20261213-1045-Chrome管理页锁边界复核-GPT-6.md)
 
 `docs/sqlite-schema.sql` 与 `core/pass_core/crates/storage/migrations/0001_initial.sql` 是相同的 V1 规范化候选 DDL，包含 `accounts/op_logs/version_vectors` 等表。当前 Tauri 和旧 Swift 实际只创建 `kv` 表，Docker Web 不使用 SQLite；因此候选 DDL 不能当作当前数据库结构，也不能直接应用到 `pass-tauri.db`。
 
@@ -262,7 +262,7 @@ Chrome 有管理页工作区快照和后台同步安全快照两种本地来源�
 
 ## 12. 已知尚未统一和不能误解的地方
 
-1. Chrome 锁定状态已由后台收口，但锁配置和业务数据仍分别存放在 `chrome.storage.local`、`chrome.storage.session` 与 IndexedDB；后续迁移必须保持锁定事件先清密钥、再清业务视图的顺序。
+1. Chrome 后台、弹窗与旧设置页锁已收口；新版管理桥的锁及裸数据密钥仍独立，尚需统一。后续迁移需先备份，再保护工作区及设置，并保持先清密钥、再清业务视图的顺序；本轮桌面整库保护不代表该扩展问题已解决。
 2. Chrome 生产合并已使用 Rust/WebAssembly（网页汇编）。单缓冲区 32 MiB，总缓冲区 64 MiB，最多 16 个句柄；超限返回明确错误，JS（脚本语言）参考仍执行 48 组对拍。
 3. 高风险同步、同步包、撤销/重做/快照恢复命令返回结构化对象；普通写命令 `delete_folder`、`set_account_folders`、`set_accounts_folders`、`set_accounts_pinned`、`restore_account`、`hard_delete_account` 成功统一返回布尔值 `true`；批量删除/恢复/清空仍返回数字 count，创建/编辑仍返回实体对象。锁设置、偏好设置等无业务载荷命令仍可返回 `null`，不能把它们误认为业务写入成功契约。
 4. Docker Web 是单用户、单进程 vault，没有 Cookie 会话、多租户授权、WebAuthn 登录或跨进程 CAS。
@@ -275,7 +275,7 @@ Chrome 有管理页工作区快照和后台同步安全快照两种本地来源�
 10. 同步服务器限流按 TCP 对端 IP，反向代理部署必须额外设计可信代理策略。
 11. `pass.data.v2` 机器 Schema 需要与 Rust/JS 当前字段同步维护；新增顺序或墓碑字段时必须同时改两份 Schema 和黄金向量。
 12. Docker Web 数据目录只能由一个实例持有；进程对 `pass-web-instance.lock` 持有的是内核排他锁，异常终止后由内核释放，遗留文件无需删除。若仍提示占用，说明另有实际进程挂载并持有同一 volume，必须停止该进程，不能通过删文件或多实例共享 volume 规避。
-13. Chrome 主密码与数据密钥包装当前为 v4：主密码字节不做 `trim`；旧 v2/v3 包装仅在成功解锁时兼容读取并立即重包为 v4。
+13. Chrome 后台 IndexedDB（浏览器数据库）的主密码数据密钥包装当前为 v4：主密码字节不做 `trim`；旧 v2/v3 包装成功解锁后重包为 v4。新版管理桥的独立工作区仍未使用该包装。
 14. 同步服务的 TLS 健康检查必须以证书域名请求，并用 `--resolve` 连接本机监听地址；禁止用 `--insecure` 绕过证书校验。
 15. `cargo fmt --check` 是 CI 阻断门禁，任何 Rust 格式漂移都必须在提交前清理。
 16. 多来源同步只有 `syncPrimarySource` 指定的来源参与合并；其它来源只作为镜像接收最终结果。主源拉取失败不得继续覆盖镜像。
