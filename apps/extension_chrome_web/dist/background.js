@@ -547,6 +547,27 @@
     await cacheUnlockedDataKey(rawKey);
     await migrateWorkspaceProtection();
   }
+  async function enableDataProtection(password, credential) {
+    normalizeCredential(credential);
+    await loadOrCreateEncryptionKey();
+    const stored = await chrome.storage.local.get([STORAGE_KEY_ENCRYPTION_KEY]);
+    const session = await chrome.storage.session.get([STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
+    const raw = base64ToBytes(stored[STORAGE_KEY_ENCRYPTION_KEY] || session[STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
+    if (raw.length !== 32) throw new Error("\u6570\u636E\u5BC6\u94A5\u4E0D\u53EF\u7528\uFF0C\u62D2\u7EDD\u542F\u7528\u4E0D\u5B8C\u6574\u4FDD\u62A4");
+    try {
+      const wrapped = await createWrappedDataKey(password, raw);
+      await chrome.storage.local.set({
+        [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: wrapped,
+        [STORAGE_KEY_ENCRYPTION_KEY]: null,
+        "pass.lock.masterCredential.v1": credential,
+        "pass.lock.enabled": true
+      });
+      await chrome.storage.local.remove(STORAGE_KEY_ENCRYPTION_KEY);
+      await cacheUnlockedDataKey(raw);
+    } finally {
+      raw.fill(0);
+    }
+  }
   async function rewrapDataEncryption(currentPassword, currentCredential, nextPassword, nextCredential) {
     await unlockDataEncryption(currentPassword, currentCredential);
     const session = await chrome.storage.session.get([STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
@@ -569,7 +590,11 @@
     const session = await chrome.storage.session.get([STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
     const rawKey = base64ToBytes(session[STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
     if (rawKey.length !== 32) throw new Error("\u65E0\u6CD5\u8BFB\u53D6\u5DF2\u89E3\u9501\u7684\u6570\u636E\u5BC6\u94A5");
-    await chrome.storage.local.set({ [STORAGE_KEY_ENCRYPTION_KEY]: bytesToBase64(rawKey) });
+    await chrome.storage.local.set({
+      [STORAGE_KEY_ENCRYPTION_KEY]: bytesToBase64(rawKey),
+      [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: null,
+      "pass.lock.enabled": false
+    });
     await chrome.storage.local.remove(STORAGE_KEY_WRAPPED_ENCRYPTION_KEY);
     unlockedEncryptionKey = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
     await chrome.storage.session.set({ [STORAGE_KEY_SESSION_ENCRYPTION_KEY]: bytesToBase64(rawKey) });
@@ -734,7 +759,10 @@
     };
   }
   async function storeWrappedDataKey(password, rawKey) {
-    await chrome.storage.local.set({ [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: await createWrappedDataKey(password, rawKey) });
+    await chrome.storage.local.set({
+      [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: await createWrappedDataKey(password, rawKey),
+      [STORAGE_KEY_ENCRYPTION_KEY]: null
+    });
   }
   async function cacheUnlockedDataKey(rawKey) {
     await chrome.storage.session.set({ [STORAGE_KEY_SESSION_ENCRYPTION_KEY]: bytesToBase64(rawKey) });
@@ -3773,8 +3801,7 @@
       }, password)) throw new Error("\u65E7\u5DE5\u4F5C\u533A\u4E3B\u5BC6\u7801\u9519\u8BEF\uFF0C\u62D2\u7EDD\u8FC1\u79FB");
       const next = await createLockMasterCredential(password);
       await migrateWorkspaceProtection();
-      await unlockDataEncryption(password, next);
-      await chrome.storage.local.set({ [STORAGE_KEY_LOCK_MASTER_CREDENTIAL]: next, [STORAGE_KEY_LOCK_ENABLED]: true });
+      await enableDataProtection(password, next);
     } else {
       if (action === "preferences") {
         if ((await getBackgroundLockStatus()).locked) throw new Error("\u6269\u5C55\u5DF2\u9501\u5B9A");

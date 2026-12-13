@@ -355,6 +355,29 @@ export async function unlockDataEncryption(password, rawCredential) {
   await migrateWorkspaceProtection();
 }
 
+export async function enableDataProtection(password, credential) {
+  normalizeCredential(credential);
+  await loadOrCreateEncryptionKey();
+  const stored = await chrome.storage.local.get([STORAGE_KEY_ENCRYPTION_KEY]);
+  const session = await chrome.storage.session.get([STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
+  const raw = base64ToBytes(stored[STORAGE_KEY_ENCRYPTION_KEY] || session[STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
+  if (raw.length !== 32) throw new Error("数据密钥不可用，拒绝启用不完整保护");
+  try {
+    const wrapped = await createWrappedDataKey(password, raw);
+    // 状态、验证器、包装及裸密钥清除同一批提交，避免启用中断形成半保护状态。
+    await chrome.storage.local.set({
+      [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: wrapped,
+      [STORAGE_KEY_ENCRYPTION_KEY]: null,
+      "pass.lock.masterCredential.v1": credential,
+      "pass.lock.enabled": true,
+    });
+    await chrome.storage.local.remove(STORAGE_KEY_ENCRYPTION_KEY);
+    await cacheUnlockedDataKey(raw);
+  } finally {
+    raw.fill(0);
+  }
+}
+
 export async function rewrapDataEncryption(currentPassword, currentCredential, nextPassword, nextCredential) {
   await unlockDataEncryption(currentPassword, currentCredential);
   const session = await chrome.storage.session.get([STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
@@ -381,7 +404,11 @@ export async function disableDataEncryption(password, rawCredential) {
   const session = await chrome.storage.session.get([STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
   const rawKey = base64ToBytes(session[STORAGE_KEY_SESSION_ENCRYPTION_KEY]);
   if (rawKey.length !== 32) throw new Error("无法读取已解锁的数据密钥");
-  await chrome.storage.local.set({ [STORAGE_KEY_ENCRYPTION_KEY]: bytesToBase64(rawKey) });
+  await chrome.storage.local.set({
+    [STORAGE_KEY_ENCRYPTION_KEY]: bytesToBase64(rawKey),
+    [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: null,
+    "pass.lock.enabled": false,
+  });
   await chrome.storage.local.remove(STORAGE_KEY_WRAPPED_ENCRYPTION_KEY);
   unlockedEncryptionKey = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
   await chrome.storage.session.set({ [STORAGE_KEY_SESSION_ENCRYPTION_KEY]: bytesToBase64(rawKey) });
@@ -561,7 +588,10 @@ async function createWrappedDataKey(password, rawKey) {
 }
 
 async function storeWrappedDataKey(password, rawKey) {
-  await chrome.storage.local.set({ [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: await createWrappedDataKey(password, rawKey) });
+  await chrome.storage.local.set({
+    [STORAGE_KEY_WRAPPED_ENCRYPTION_KEY]: await createWrappedDataKey(password, rawKey),
+    [STORAGE_KEY_ENCRYPTION_KEY]: null,
+  });
 }
 
 async function cacheUnlockedDataKey(rawKey) {

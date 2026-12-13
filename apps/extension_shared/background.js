@@ -45,6 +45,7 @@ import {
   migrateWorkspaceProtection,
   readWorkspaceValue,
   writeWorkspaceValue,
+  enableDataProtection,
 } from "./data_store.js";
 import {
   createLockMasterCredential,
@@ -1155,8 +1156,7 @@ async function manageWorkspaceLock(payload) {
     const next = await createLockMasterCredential(password);
     // 先迁移并备份工作区，再用已有数据密钥建立主密码保护。
     await migrateWorkspaceProtection();
-    await unlockDataEncryption(password, next);
-    await chrome.storage.local.set({ [STORAGE_KEY_LOCK_MASTER_CREDENTIAL]: next, [STORAGE_KEY_LOCK_ENABLED]: true });
+    await enableDataProtection(password, next);
   } else {
     if (action === "preferences") {
       if ((await getBackgroundLockStatus()).locked) throw new Error("扩展已锁定");
@@ -1179,7 +1179,7 @@ async function manageWorkspaceLock(payload) {
   });
   const now = Date.now();
   await chrome.storage.session.set({ [STORAGE_KEY_LOCK_UNLOCKED_AT]: now, [STORAGE_KEY_LOCK_LAST_ACTIVITY]: now });
-  await broadcastLockState(false);
+    await broadcastLockState(false);
   return { ok: true };
 }
 

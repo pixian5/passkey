@@ -308,6 +308,16 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       run.then(() => sendResponse({ ok: true })).catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
       return true;
     });
+    let backgroundLockTimer;
+    globalThis.addEventListener?.("blur", () => {
+      void getLock().then((lock) => {
+        if (!lock.enabled || lock.locked || lock.lockPolicy !== "onBackground") return;
+        backgroundLockTimer = setTimeout(() => {
+          void sendBackgroundMessage({ type: "PASS_LOCK_NOW" });
+        }, Math.max(0, lock.backgroundLockDelaySeconds) * 1000);
+      });
+    });
+    globalThis.addEventListener?.("focus", () => clearTimeout(backgroundLockTimer));
   }
 
   let mutationChain = Promise.resolve();

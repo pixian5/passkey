@@ -56,6 +56,7 @@ const {
   migrateWorkspaceProtection,
   readWorkspaceValue,
   writeWorkspaceValue,
+  enableDataProtection,
 } = await import("../data_store.js");
 const {
   base64ToBytes,
@@ -440,6 +441,28 @@ test("工作区认证失败不能删除唯一裸密钥或覆盖旧密文", async
   const after = await local.get([key, "pass.web.workspace.bridge.dataKey.v1"]);
   assert.deepEqual(after[key], corrupt);
   assert.equal(after["pass.web.workspace.bridge.dataKey.v1"], raw);
+});
+
+test("启用关闭保护同批提交状态和包装，冷启动继续使用原数据", async () => {
+  const password = " atomic master ";
+  const credential = await createLockMasterCredential(password);
+  await setAccounts([{ recordId: "atomic-account", password: "synthetic-atomic" }]);
+  await enableDataProtection(password, credential);
+  const protectedState = await local.get([LEGACY_KEY, WRAPPED_KEY, "pass.lock.enabled", "pass.lock.masterCredential.v1"]);
+  assert.equal(protectedState[LEGACY_KEY], undefined);
+  assert.equal(protectedState[WRAPPED_KEY].version, 4);
+  assert.equal(protectedState["pass.lock.enabled"], true);
+  assert.deepEqual(protectedState["pass.lock.masterCredential.v1"], credential);
+  await lockDataEncryption();
+  await resetDataStoreRuntimeForTests();
+  await assert.rejects(() => getAccounts(), /锁定/);
+  await unlockDataEncryption(password, credential);
+  assert.equal((await getAccounts())[0].password, "synthetic-atomic");
+  await disableDataEncryption(password, credential);
+  await lockDataEncryption();
+  await resetDataStoreRuntimeForTests();
+  assert.equal((await getAccounts())[0].password, "synthetic-atomic");
+  assert.equal((await local.get(["pass.lock.enabled"]))["pass.lock.enabled"], false);
 });
 
 test("迁移标记已存在时仍会转换 Safari 新来源中的旧集合", async () => {
