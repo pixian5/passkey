@@ -71,6 +71,7 @@ const LOCK_PBKDF2_ITERS: u32 = 310_000;
 const SYNC_OUTBOX_MAX_ATTEMPTS: u32 = 12;
 const SYNC_OUTBOX_BASE_DELAY_MS: i64 = 5_000;
 const SYNC_OUTBOX_MAX_DELAY_MS: i64 = 60 * 60 * 1_000;
+const DEFAULT_SYNC_SERVER_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 struct AppState {
@@ -1817,6 +1818,16 @@ fn classify_sync_error(error: &str) -> (&'static str, bool) {
 struct FetchResult {
     body: Option<Vec<u8>>,
     etag: Option<String>,
+    max_body_bytes: Option<usize>,
+}
+
+fn advertised_sync_max_body_bytes(headers: &ReqwestHeaderMap) -> usize {
+    headers
+        .get("X-Sync-Max-Body-Bytes")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_SYNC_SERVER_MAX_BODY_BYTES)
 }
 
 fn visible_accounts(payload: &SyncPayload) -> usize {
@@ -2062,10 +2073,13 @@ fn self_hosted_get(base: &str, token: &str) -> Result<FetchResult, String> {
         .headers(auth_headers(token)?)
         .send()
         .map_err(|e| format!("拉取同步状态失败：{e}"))?;
+    // 旧版服务器未返回上限时按协议默认 8 MiB 预检，避免超限包进入自动重试。
+    let max_body_bytes = Some(advertised_sync_max_body_bytes(response.headers()));
     if response.status() == ReqwestStatusCode::NOT_FOUND {
         return Ok(FetchResult {
             body: None,
             etag: None,
+            max_body_bytes,
         });
     }
     if !response.status().is_success() {
@@ -2087,6 +2101,7 @@ fn self_hosted_get(base: &str, token: &str) -> Result<FetchResult, String> {
     Ok(FetchResult {
         body: (!body.is_empty()).then_some(body),
         etag,
+        max_body_bytes,
     })
 }
 
@@ -2095,8 +2110,15 @@ fn self_hosted_put(
     token: &str,
     body: &[u8],
     etag: Option<&str>,
+    max_body_bytes: Option<usize>,
     idempotency_key: &str,
 ) -> Result<String, String> {
+    if let Some(limit) = max_body_bytes.filter(|limit| body.len() > *limit) {
+        return Err(format!(
+            "SYNC_PAYLOAD_TOO_LARGE: 同步包 {} 字节超过服务器请求上限 {} 字节；本地数据已保留，请提高 PASS_SYNC_MAX_BODY_BYTES 后手动重试",
+            body.len(), limit
+        ));
+    }
     let url = format!("{}/v2/sync/state", sync_base_url(base)?);
     let mut headers = auth_headers(token)?;
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -2393,6 +2415,7 @@ fn webdav_get(
         return Ok(FetchResult {
             body: None,
             etag: None,
+            max_body_bytes: None,
         });
     }
     if !response.status().is_success() {
@@ -2414,6 +2437,7 @@ fn webdav_get(
     let result = FetchResult {
         body: (!body.is_empty()).then_some(body),
         etag,
+        max_body_bytes: None,
     };
     require_webdav_etag_for_existing(&result.body, &result.etag)?;
     Ok(result)
@@ -2974,6 +2998,7 @@ fn run_self_hosted_sync(
     let mut wire = encrypt_sync_document(&sync_bundle_document(v, &to_store), key)?;
     let mut attempt = 0;
     let mut current_etag = fetched.etag;
+    let mut remote_max_body_bytes = fetched.max_body_bytes;
     let mut local_applied = false;
     loop {
         attempt += 1;
@@ -3000,6 +3025,7 @@ fn run_self_hosted_sync(
             token,
             &wire,
             current_etag.as_deref(),
+            remote_max_body_bytes,
             &retry_context.idempotency_key,
         ) {
             Ok(new_etag) => {
@@ -3039,6 +3065,7 @@ fn run_self_hosted_sync(
                     }
                 };
                 current_etag = latest.etag.clone();
+                remote_max_body_bytes = latest.max_body_bytes.or(remote_max_body_bytes);
                 remote = match parse_remote_sync_payload(
                     latest.body.as_deref(),
                     key,
@@ -5784,6 +5811,22 @@ mod tests {
         assert!(require_webdav_etag_for_existing(&non_empty, &Some("etag-valid".into())).is_ok());
         assert!(require_webdav_etag_for_existing(&empty, &None).is_ok());
         assert!(require_webdav_etag_for_existing(&None, &None).is_ok());
+    }
+
+    #[test]
+    fn self_hosted_upload_limit_uses_advertised_value_or_protocol_default() {
+        let mut headers = ReqwestHeaderMap::new();
+        assert_eq!(
+            advertised_sync_max_body_bytes(&headers),
+            DEFAULT_SYNC_SERVER_MAX_BODY_BYTES,
+        );
+        headers.insert("X-Sync-Max-Body-Bytes", HeaderValue::from_static("2097152"));
+        assert_eq!(advertised_sync_max_body_bytes(&headers), 2 * 1024 * 1024);
+        headers.insert("X-Sync-Max-Body-Bytes", HeaderValue::from_static("0"));
+        assert_eq!(
+            advertised_sync_max_body_bytes(&headers),
+            DEFAULT_SYNC_SERVER_MAX_BODY_BYTES,
+        );
     }
 
     #[test]

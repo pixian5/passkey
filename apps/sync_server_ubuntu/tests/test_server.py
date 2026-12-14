@@ -425,7 +425,32 @@ class PassSyncServerTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers["ETag"], put_body["etag"])
             self.assertEqual(int(response.headers["X-Sync-Revision"]), put_body["revision"])
+            self.assertEqual(
+                int(response.headers["X-Sync-Max-Body-Bytes"]),
+                self.server.config.max_body_bytes,
+            )
             self.assertEqual(json.loads(response.read().decode("utf-8"))["exportedAtMs"], 10)
+
+    def test_empty_v2_state_advertises_body_limit_for_clients(self) -> None:
+        request_headers = {
+            "Authorization": "Bearer secret-token",
+            "Origin": "chrome-extension://test",
+        }
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            self.request("GET", "/v2/sync/state", headers=request_headers)
+        response = context.exception
+        try:
+            self.assertEqual(response.code, 404)
+            self.assertEqual(
+                int(response.headers["X-Sync-Max-Body-Bytes"]),
+                self.server.config.max_body_bytes,
+            )
+            self.assertIn(
+                "X-Sync-Max-Body-Bytes",
+                response.headers["Access-Control-Expose-Headers"],
+            )
+        finally:
+            response.close()
 
     def test_v2_version_and_audit_aliases(self) -> None:
         headers = {

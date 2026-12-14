@@ -23,6 +23,8 @@
 
 请求写入现有状态时必须携带 `If-Match`；服务器返回 `ETag`、`X-Sync-Revision` 和版本信息。`412`/`428` 表示并发条件失败，客户端重新拉取、合并并重试；每次逻辑写入使用 `Idempotency-Key`。Bearer 认证可选，服务器没有配置令牌时不应要求客户端发送 `Authorization`。
 
+当前同步服务在 `GET /v2/sync/state` 的成功与空状态 404 响应中返回 `X-Sync-Max-Body-Bytes`。Pass Web 按序列化后请求体的字节数预检，再发 `PUT`；超过上限时保留本地数据并停止自动重试。未公布该响应头的服务器按 8 MiB 默认值预检。跨域调用只有在该来源已获允许时才能读取此响应头。
+
 ## 3. WebDAV
 
 Tauri、Docker Web 和 Chrome Web 扩展支持通过 HTTPS WebDAV 读写一个 JSON 资源，Basic Auth 可选，并使用 ETag/If-Match 做并发保护。Chrome 在后台 Service Worker 中发请求，依靠 manifest host permission 跨域；管理页只提交设置和一次同步意图，不直接请求 WebDAV。

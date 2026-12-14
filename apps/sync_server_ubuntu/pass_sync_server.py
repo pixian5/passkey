@@ -837,10 +837,15 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
             )
         except RequestError as error:
             self.server.record_error()
+            # 空状态也要告知同步客户端上传上限，避免先上传超限密文再收到连接中断。
+            extra_headers = None
+            if self.command in {"GET", "HEAD"} and self.path.split("?", 1)[0] == "/v2/sync/state":
+                extra_headers = {"X-Sync-Max-Body-Bytes": str(self.server.config.max_body_bytes)}
             self._send_json(
                 error.status,
                 {"error": error.code, "message": error.message},
                 head_only=head_only if expect_body is False else False,
+                extra_headers=extra_headers,
             )
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # 客户端已断开时无法再发送 500，保留诊断即可，避免二次异常污染错误统计。
@@ -919,6 +924,7 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
             "X-Sync-Scope": scope,
             "Cache-Control": "no-store",
             "X-Sync-Revision": str(self.server.repository.current_revision(scope)),
+            "X-Sync-Max-Body-Bytes": str(self.server.config.max_body_bytes),
         }
         self._send_bytes(HTTPStatus.OK, body_bytes, headers=headers, head_only=head_only)
 
@@ -1142,7 +1148,7 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
         return {
             "Access-Control-Allow-Origin": origin,
             "Vary": "Origin",
-            "Access-Control-Expose-Headers": "ETag, X-Payload-Sha256, X-Sync-Scope, X-Sync-Revision, X-Sync-Idempotency-Key",
+            "Access-Control-Expose-Headers": "ETag, X-Payload-Sha256, X-Sync-Scope, X-Sync-Revision, X-Sync-Idempotency-Key, X-Sync-Max-Body-Bytes",
         }
 
     def _trace_context(self) -> dict[str, str | None]:
