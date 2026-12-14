@@ -1,0 +1,25 @@
+# 将域名、证书路径及日志路径替换为实际值；仅此站点使用源站严格证书。
+server {
+    listen 80;
+    server_name pk.xbz.app;
+    return 301 https://$host$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name pk.xbz.app;
+    ssl_certificate /etc/pass-web/tls/origin.crt;
+    ssl_certificate_key /etc/pass-web/tls/origin.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 32m;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+    location / {
+        proxy_pass http://127.0.0.1:53335;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 90s;
+        proxy_no_cache 1;
+        proxy_cache_bypass 1;
+    }
+}

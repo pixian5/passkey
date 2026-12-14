@@ -1,6 +1,6 @@
 # Pass Web Docker 开发与发布设计
 
-> 文档性质：当前单用户容器运行规范 + 后续生产发布设计。它不表示多用户、WebAuthn、跨进程 CAS、多架构发布和生产自动回滚已经完成。
+> 文档性质：Docker 容器开发规范与早期发布设计。当前网页登录模式已支持多用户会话和 UUID 租户隔离；WebAuthn、网页管理员控制台、跨进程 CAS、多架构发布和生产自动回滚仍未实现。服务器自动部署按用户要求关闭，当前安装状态以最新验收记录为准。
 
 本文只描述 Pass Web 的 Docker/OCI 容器化方案，不描述 Ubuntu 裸机安装，也不把 Docker 当成业务层。业务规则、数据模型和同步合并规则仍由 Rust 服务与 `core/pass_core` 提供；Docker 负责构建、封装、运行、持久化和发布。
 
@@ -26,12 +26,12 @@
 - `apps/pass-web/docker-compose.yml`：单服务 Compose 和 named volume。
 - 根目录 `.dockerignore`：排除源码仓库中的构建缓存、依赖、现有 dist 和本地数据。
 - `apps/pass-web/Caddyfile.example`：反向代理模板。
-- `.github/workflows/deploy-pass-web.yml`：测试通过后可选 SSH 到服务器构建并重启。
+- `.github/workflows/deploy-pass-web.yml`：手动触发的历史 Docker 发布流程；项目按用户要求关闭自动部署，触发前须核对工作流与部署变量状态。
 - `/healthz`：返回服务健康状态，不需要读取保险库内容。
 - Compose 默认只绑定宿主机回环地址，并通过 `curl` 健康检查 `/healthz`。
 - Web vault 使用 AES-256-GCM；密文文件和独立密钥文件位于同一数据目录。
 
-当前单用户 Docker 版已具备同步预览/合并、同步包浏览器上传下载、CSV 双向导入导出和本地快照恢复。多用户、WebAuthn、审计和生产级自动回滚仍需后续实现；本文的 Docker 设计必须兼容这些能力，但不假设它们已经实现。
+Docker 版除单保险库模式外，也可配置 `PASS_WEB_USERS_FILE` 与 `PASS_WEB_REQUIRE_AUTH=1`，为每个登录账户分配独立租户目录。同步预览/合并、同步包上传下载、CSV 双向导入导出和本地快照恢复均可用。WebAuthn、网页管理员控制台、审计、多进程 CAS 和生产级自动回滚仍是后续目标；本文件的容器构建/发布流程需对照当前工作流复核。
 
 ## 2. 总体架构
 

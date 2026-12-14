@@ -16,6 +16,10 @@ import androidx.credentials.CreatePasswordResponse
 import androidx.credentials.GetCredentialResponse
 import androidx.credentials.GetPasswordOption
 import androidx.credentials.PasswordCredential
+import androidx.credentials.CreatePublicKeyCredentialRequest
+import androidx.credentials.CreatePublicKeyCredentialResponse
+import androidx.credentials.GetPublicKeyCredentialOption
+import androidx.credentials.PublicKeyCredential
 import androidx.credentials.provider.PendingIntentHandler
 import org.json.JSONArray
 import org.json.JSONObject
@@ -57,6 +61,21 @@ class PassCredentialSettingsActivity : Activity() {
                             .setNegativeButton("取消", null).show()
                     } else chooseBundle()
                 }
+                val endpoint = input("HTTPS 同步服务器")
+                val token = input("同步访问令牌", true)
+                button("启用每 15 分钟后台同步") {
+                    val password = runCatching { password() }.getOrElse { status.text = it.message; return@button }
+                    val address = endpoint.text.toString().trim()
+                    val accessToken = token.text.toString()
+                    val encryptionKey = syncKey.text.toString().trim()
+                    work {
+                        AndroidSync.configure(this, password, address, accessToken, encryptionKey)
+                        AndroidSync.syncConfigured(this)
+                        runOnUiThread { master.text.clear(); token.text.clear(); syncKey.text.clear(); status.text = "后台同步已启用，首轮同步完成。" }
+                    }
+                }
+                button("立即同步") { work { AndroidSync.syncConfigured(this); runOnUiThread { status.text = "同步完成" } } }
+                button("关闭后台同步") { AndroidSync.disable(this); status.text = "后台同步已关闭，设备保存的同步凭据已删除。" }
             }
         }
         setContentView(ScrollView(this).apply { addView(root) })
@@ -104,6 +123,28 @@ class PassCredentialSettingsActivity : Activity() {
         val request = PendingIntentHandler.retrieveProviderGetCredentialRequest(intent)
         if (request == null) { status.text = "系统密码请求无效，请重新选择账号。"; return }
         line("请求应用 " + request.callingAppInfo.packageName)
+        if (intent.getStringExtra("pass.kind") == "public-key") {
+            button("解锁并提供所选通行密钥") {
+                val password = runCatching { password() }.getOrElse { status.text = it.message; return@button }
+                val id = intent.getStringExtra(PassProviderRepository.EXTRA_ACCOUNT_ID).orEmpty()
+                work {
+                    val payload = AndroidVault.load(this, password)
+                    val keys = payload.optJSONArray("passkeys") ?: JSONArray()
+                    val key = (0 until keys.length()).map(keys::getJSONObject).single { it.optString("credentialIdB64u") == id }
+                    val option = request.credentialOptions.filterIsInstance<GetPublicKeyCredentialOption>().first {
+                        JSONObject(it.requestJson).optString("rpId") == key.optString("rpId")
+                    }
+                    val origin = DomainAssociation.verifiedOrigin(this, request.callingAppInfo, key.getString("rpId"))
+                    val response = PasskeyProtocol.assertion(JSONObject(option.requestJson), key,
+                        origin, option.clientDataHash)
+                    val result = Intent()
+                    PendingIntentHandler.setGetCredentialResponse(result,
+                        GetCredentialResponse(PublicKeyCredential(response.toString())), request)
+                    runOnUiThread { master.text.clear(); setResult(RESULT_OK, result); finish() }
+                }
+            }
+            return
+        }
         line("所选用户名 " + intent.getStringExtra(PassProviderRepository.EXTRA_USERNAME).orEmpty())
         button("解锁并提供所选密码") {
             val password = runCatching { password() }.getOrElse { status.text = it.message; return@button }
@@ -116,6 +157,13 @@ class PassCredentialSettingsActivity : Activity() {
                         !it.optBoolean("isDeleted") && !it.optBoolean("isPermanentlyDeleted")
                 }
                 val username = account.getString("username")
+                val callingPackage = request.callingAppInfo.packageName
+                val sites = account.optJSONArray("sites") ?: JSONArray()
+                require((0 until sites.length()).any { sites.optString(it) == callingPackage ||
+                    runCatching { DomainAssociation.verifiedOrigin(this, request.callingAppInfo,
+                        PassProviderRepository.normalizeDomain(sites.optString(it))); true }.getOrDefault(false) }) {
+                    "账号与请求应用没有可验证的域关联"
+                }
                 require(request.credentialOptions.filterIsInstance<GetPasswordOption>().any {
                     it.allowedUserIds.isEmpty() || username in it.allowedUserIds
                 }) { "账号不属于本次密码请求" }
@@ -133,16 +181,54 @@ class PassCredentialSettingsActivity : Activity() {
 
     private fun showCreate() {
         val request = PendingIntentHandler.retrieveProviderCreateCredentialRequest(intent)
+        val publicKey = request?.callingRequest as? CreatePublicKeyCredentialRequest
+        if (request != null && publicKey != null) {
+            val options = JSONObject(publicKey.requestJson)
+            val rp = options.getJSONObject("rp").getString("id")
+            line("创建通行密钥：$rp")
+            line("请求应用 " + request.callingAppInfo.packageName)
+            button("解锁并创建通行密钥") {
+                val password = runCatching { password() }.getOrElse { status.text = it.message; return@button }
+                work {
+                    val origin = DomainAssociation.verifiedOrigin(this, request.callingAppInfo, rp)
+                    synchronized(AndroidVault) {
+                        val payload = if (AndroidVault.exists(this)) AndroidVault.load(this, password)
+                            else JSONObject().put("accounts", JSONArray()).put("folders", JSONArray()).put("passkeys", JSONArray())
+                        val keys = payload.optJSONArray("passkeys") ?: JSONArray().also { payload.put("passkeys", it) }
+                        val excluded = options.optJSONArray("excludeCredentials") ?: JSONArray()
+                        require(!(0 until keys.length()).any { i ->
+                            val existing = keys.getJSONObject(i)
+                            existing.optString("rpId") == rp && !existing.optBoolean("isPermanentlyDeleted") &&
+                                (0 until excluded.length()).any { excluded.getJSONObject(it).optString("id") == existing.optString("credentialIdB64u") }
+                        }) { "该通行密钥已存在" }
+                        val (record, response) = PasskeyProtocol.create(options,
+                            origin, publicKey.clientDataHash)
+                        keys.put(record)
+                        AndroidVault.save(this, payload, password)
+                        val result = Intent()
+                        PendingIntentHandler.setCreateCredentialResponse(result, CreatePublicKeyCredentialResponse(response.toString()))
+                        runOnUiThread { master.text.clear(); setResult(RESULT_OK, result); finish() }
+                    }
+                }
+            }
+            return
+        }
         val credential = request?.callingRequest as? CreatePasswordRequest
         if (request == null || credential == null) { status.text = "只支持系统密码保存请求。"; return }
         line("请求应用 " + request.callingAppInfo.packageName)
         line("保存用户名 " + credential.id)
-        val site = input("站点或应用标识").apply { setText(request.callingAppInfo.packageName) }
+        val verifiedSite = runCatching { DomainAssociation.passwordSite(this, request.callingAppInfo) }
+            .getOrElse { status.text = "请求应用来源无法验证"; return }
+        val site = input("站点或应用标识").apply { setText(verifiedSite) }
         button("解锁并保存密码") {
             val password = runCatching { password() }.getOrElse { status.text = it.message; return@button }
             val siteValue = site.text.toString().trim()
             if (siteValue.isEmpty()) { status.text = "请填写站点或应用标识"; return@button }
             work {
+                if (siteValue != request.callingAppInfo.packageName) {
+                    DomainAssociation.verifiedOrigin(this, request.callingAppInfo, siteValue)
+                }
+                synchronized(AndroidVault) {
                 val payload = if (AndroidVault.exists(this)) AndroidVault.load(this, password)
                     else JSONObject().put("accounts", JSONArray()).put("folders", JSONArray()).put("passkeys", JSONArray())
                 val accounts = payload.getJSONArray("accounts")
@@ -164,6 +250,7 @@ class PassCredentialSettingsActivity : Activity() {
                     master.text.clear()
                     setResult(RESULT_OK, result)
                     finish()
+                }
                 }
             }
         }

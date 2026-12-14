@@ -118,6 +118,52 @@ test("PassClientAdapter invokes HTTP RPC in web mode with token", async () => {
   }
 });
 
+test("网页登录会话透传 CSRF，令牌不替代租户身份", async () => {
+  const { clearWebSession } = await import("../../codex-tauri/src/web_login.js");
+  clearWebSession();
+  const originalWindow = globalThis.window;
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.window = { localStorage: { getItem: () => "" } };
+    let csrf;
+    globalThis.fetch = async (url, options) => {
+      if (url === "/api/session") return { json: async () => ({ enabled: true, authenticated: true, csrf: "session-csrf" }) };
+      csrf = options.headers["x-pass-csrf"];
+      assert.equal(options.credentials, "same-origin");
+      return { ok: true, json: async () => ({ result: true }) };
+    };
+    assert.equal(await new PassClientAdapter().invoke("get_app_state"), true);
+    assert.equal(csrf, "session-csrf");
+  } finally { clearWebSession(); globalThis.window = originalWindow; globalThis.fetch = originalFetch; }
+});
+
+test("网页登录过期重新认证且不弹旧令牌框，也不重放写操作", async () => {
+  const { clearWebSession, getWebCsrf } = await import("../../codex-tauri/src/web_login.js");
+  clearWebSession();
+  const originalWindow = globalThis.window;
+  const originalFetch = globalThis.fetch;
+  try {
+    let prompts = 0;
+    let sessions = 0;
+    let writes = 0;
+    globalThis.window = { localStorage: { getItem: () => "" }, prompt: () => { prompts++; return ""; } };
+    globalThis.fetch = async (url) => {
+      if (url === "/api/session") {
+        sessions++;
+        return { json: async () => ({ enabled: true, authenticated: true, csrf: sessions === 1 ? "old-csrf" : "new-csrf" }) };
+      }
+      writes++;
+      return { ok: false, status: 401, json: async () => ({ error: "登录已过期" }) };
+    };
+    await assert.rejects(new PassClientAdapter().invoke("update_account", { id: "synthetic" }), /登录已过期/);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(prompts, 0);
+    assert.equal(writes, 1);
+    assert.equal(sessions, 2);
+    assert.equal(getWebCsrf(), "new-csrf");
+  } finally { clearWebSession(); globalThis.window = originalWindow; globalThis.fetch = originalFetch; }
+});
+
 test("triggerBlobDownload handles base64 payload cleanly", () => {
   const originalDocument = globalThis.document;
   const originalUrl = globalThis.URL;

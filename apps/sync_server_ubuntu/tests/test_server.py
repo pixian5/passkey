@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import importlib.util
 import json
 import os
@@ -905,6 +906,31 @@ class PassSyncServerTests(unittest.TestCase):
             )
         self.assertEqual(context.exception.code, 413)
         context.exception.close()
+
+    def test_expect_100_rejects_large_payload_before_body_is_sent(self) -> None:
+        self.server.config = AppConfig(
+            host="127.0.0.1",
+            port=0,
+            db_path=Path(self.temp_dir.name) / "sync.sqlite3",
+            token_scopes={"secret-token": "default"},
+            max_body_bytes=32,
+        )
+        for endpoint in ("/v1/sync/payload", "/v2/sync/state"):
+            with self.subTest(endpoint=endpoint):
+                # 只发送请求头；若服务端错误地等待请求体，此处会超时而不是通过。
+                with socket.create_connection(self.server.server_address, timeout=5) as connection:
+                    connection.sendall((
+                        f"PUT {endpoint} HTTP/1.1\r\n"
+                        "Host: localhost\r\n"
+                        "Authorization: Bearer secret-token\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: 64\r\n"
+                        "Expect: 100-continue\r\n\r\n"
+                    ).encode("ascii"))
+                    with http.client.HTTPResponse(connection) as response:
+                        response.begin()
+                        self.assertEqual(response.status, 413)
+                        self.assertEqual(json.loads(response.read())["error"], "PAYLOAD_TOO_LARGE")
 
     def test_default_max_body_bytes_supports_multi_megabyte_vaults_and_busy_timeout(self) -> None:
         self.assertGreaterEqual(server_module.AppConfig("127.0.0.1", 0, Path("db"), {}).max_body_bytes, 8 * 1024 * 1024)

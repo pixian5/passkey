@@ -52,7 +52,18 @@ object AndroidVaultCrypto {
         require(plaintext.size <= MAX_BYTES) { "保险库超过当前大小限制" }
         val salt = ByteArray(16).also(random::nextBytes)
         val nonce = ByteArray(12).also(random::nextBytes)
-        val index = encode(metadata(payload).toString().toByteArray(UTF_8))
+        val index = encode(JSONObject().put("accounts", metadata(payload)).put("passkeys",
+            JSONArray().apply {
+                val keys = payload.optJSONArray("passkeys") ?: JSONArray()
+                for (i in 0 until keys.length()) {
+                    val item = keys.getJSONObject(i)
+                    if (!item.optBoolean("isDeleted") && !item.optBoolean("isPermanentlyDeleted")) {
+                        put(JSONObject().put("credentialIdB64u", item.optString("credentialIdB64u"))
+                            .put("rpId", item.optString("rpId")).put("userName", item.optString("userName"))
+                            .put("displayName", item.optString("displayName")))
+                    }
+                }
+            }).toString().toByteArray(UTF_8))
         val key = derive(password, salt, ITERATIONS)
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -89,7 +100,9 @@ object AndroidVaultCrypto {
         require(raw.length <= MAX_BYTES * 2) { "保险库文件过大" }
         val envelope = JSONObject(raw)
         require(envelope.optString("schema") == SCHEMA) { "不支持的保险库格式" }
-        return JSONObject().put("accounts", JSONArray(String(decode(envelope.getString("index")), UTF_8)))
+        val decoded = String(decode(envelope.getString("index")), UTF_8)
+        return if (decoded.startsWith("[")) JSONObject().put("accounts", JSONArray(decoded))
+            else JSONObject(decoded)
     }
 
     fun importSyncBundle(raw: String, syncKey: String): JSONObject {

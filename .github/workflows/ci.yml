@@ -89,6 +89,12 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - name: 安卓共享核心构建依赖
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "cmake;3.22.1" >/dev/null
       - run: ./gradlew testDebugUnitTest assembleDebug
 
   safari-unsigned:
@@ -149,6 +155,12 @@ jobs:
       - run: cargo build --manifest-path apps/pass-web/Cargo.toml --locked
       - name: 网页实际进程故障与解锁竞争回归
         run: node scripts/test_pass_web_faults.mjs apps/pass-web/target/debug/pass-web
+      - name: 登录会话与租户隔离
+        run: node scripts/test_pass_web_sessions.mjs apps/pass-web/target/debug/pass-web
+      - name: 慢网络与本地编辑崩溃交错
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python scripts/test_pass_web_interleaving.py apps/pass-web/target/debug/pass-web
 
   quality-gates:
     runs-on: ubuntu-latest

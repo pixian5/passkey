@@ -8,6 +8,7 @@ const extensionDir = resolve(repoRoot, "apps/extension_chrome_web");
 
 const sourceMain = resolve(root, "src/main.js");
 const sourceAdapter = resolve(root, "src/adapter.js");
+const sourceWebLogin = resolve(root, "src/web_login.js");
 const sourceTotp = resolve(root, "src/totp.js");
 const sourceUiUtils = resolve(root, "src/ui_utils.js");
 const sourceVaultFilters = resolve(root, "src/vault_filters.js");
@@ -33,6 +34,8 @@ async function syncExtensionUi() {
   // Single UI source: copy Tauri/Web management page into the Chrome web-options surface.
   await cp(sourceMain, resolve(extensionDir, "web-main.js"));
   await cp(sourceAdapter, resolve(extensionDir, "adapter.js"));
+  // 登录模块是适配器的静态依赖，扩展不执行网页登录也必须完整分发。
+  await cp(sourceWebLogin, resolve(extensionDir, "web_login.js"));
   await cp(sourceTotp, resolve(extensionDir, "totp.js"));
   await cp(sourceUiUtils, resolve(extensionDir, "ui_utils.js"));
   await cp(sourceVaultFilters, resolve(extensionDir, "vault_filters.js"));

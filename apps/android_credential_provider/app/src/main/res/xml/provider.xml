@@ -5,5 +5,6 @@
     android:settingsActivity="com.pass.credentialprovider.PassLauncherActivity">
     <capabilities>
         <capability name="android.credentials.TYPE_PASSWORD_CREDENTIAL" />
+        <capability name="android.credentials.TYPE_PUBLIC_KEY_CREDENTIAL" />
     </capabilities>
 </credential-provider>

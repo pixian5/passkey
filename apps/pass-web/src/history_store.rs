@@ -22,6 +22,7 @@ pub const HISTORY_INDEX_FILE: &str = "pass-web-history-index-v1.enc";
 pub const HISTORY_DIR_NAME: &str = "history";
 pub const MAX_UNDO_ENTRIES: usize = 100;
 pub const MAX_SNAPSHOT_ENTRIES: usize = 20;
+const DEFAULT_HISTORY_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 const HISTORY_INDEX_AAD: &[u8] = b"pass.web.history-index.v1";
 const HISTORY_ENTRY_AAD_PREFIX: &str = "pass.web.history-entry.v1:";
@@ -231,6 +232,51 @@ pub fn gc_unreferenced_files(data_dir: &Path, index: &HistoryIndex) {
                 );
             }
         }
+    }
+}
+
+/// 提交前按总字节预算淘汰最旧引用，至少保留最近一次变更的恢复点。
+pub fn enforce_disk_budget(data_dir: &Path, index: &mut HistoryIndex) {
+    let maximum = std::env::var("PASS_WEB_HISTORY_MAX_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_HISTORY_MAX_BYTES);
+    loop {
+        let live = index.live_payload_ids();
+        let bytes: u64 = live
+            .iter()
+            .filter_map(|id| entry_file_name(id).ok())
+            .filter_map(|name| fs::metadata(entry_dir(data_dir).join(name)).ok())
+            .map(|meta| meta.len())
+            .sum();
+        if bytes <= maximum || live.len() <= 1 {
+            break;
+        }
+        let oldest = index
+            .undo
+            .iter()
+            .chain(index.redo.iter())
+            .map(|entry| (entry.created_at_ms, entry.effective_payload_id()))
+            .chain(
+                index
+                    .snapshots
+                    .iter()
+                    .map(|entry| (entry.created_at_ms, entry.effective_payload_id())),
+            )
+            .min_by_key(|(time, _)| *time)
+            .map(|(_, id)| id.to_string());
+        let Some(oldest) = oldest else {
+            break;
+        };
+        index
+            .undo
+            .retain(|entry| entry.effective_payload_id() != oldest);
+        index
+            .redo
+            .retain(|entry| entry.effective_payload_id() != oldest);
+        index
+            .snapshots
+            .retain(|entry| entry.effective_payload_id() != oldest);
     }
 }
 

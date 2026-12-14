@@ -879,7 +879,7 @@
   }
 
   // extension_version.js
-  var PASS_EXTENSION_VERSION = "2.2.9";
+  var PASS_EXTENSION_VERSION = "2.3.1";
 
   // popup.js
   var STORAGE_KEY_DEVICE_NAME = "pass.deviceName";

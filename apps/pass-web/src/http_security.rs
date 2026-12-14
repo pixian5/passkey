@@ -115,19 +115,41 @@ pub fn validate_request_host_and_origin(
         )
     };
 
-    if !config.auth_enabled {
-        if let Some(host) = parsed_host.as_deref() {
-            if !host_allowed_in_unauthenticated_mode(host, &config.allowed_hosts) {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "拒绝非回环 Host 访问无令牌 Pass Web 实例（防 DNS Rebinding）",
-                ));
-            }
+    if let Some(host) = parsed_host.as_deref() {
+        let allowed = if config.auth_enabled {
+            config.allowed_hosts.is_empty()
+                || host_allowed_in_unauthenticated_mode(host, &config.allowed_hosts)
+        } else {
+            host_allowed_in_unauthenticated_mode(host, &config.allowed_hosts)
+        };
+        if !allowed {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "请求 Host 不在允许列表中（防 DNS Rebinding）",
+            ));
         }
     }
 
     let is_api_mutation =
         path.starts_with("/api/") && *method != Method::GET && *method != Method::HEAD;
+    if config.auth_enabled
+        && is_api_mutation
+        && headers.contains_key(header::COOKIE)
+        && !headers.contains_key(header::ORIGIN)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "带会话 Cookie 的写请求必须包含 Origin",
+        ));
+    }
+    if path == "/api/session"
+        && headers
+            .get("sec-fetch-site")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("cross-site"))
+    {
+        return Err((StatusCode::FORBIDDEN, "拒绝跨站调用 Pass Web API"));
+    }
     if !is_api_mutation {
         return Ok(());
     }
@@ -165,6 +187,9 @@ pub fn validate_request_host_and_origin(
             .any(|item| item == &normalized_origin)
         {
             return Ok(());
+        }
+        if config.auth_enabled && !config.allowed_origins.is_empty() {
+            return Err((StatusCode::FORBIDDEN, "Origin 不在允许列表中"));
         }
         let parsed_origin = Url::parse(raw_origin.trim())
             .map_err(|_| (StatusCode::FORBIDDEN, "Origin 请求头无效"))?;
@@ -254,6 +279,15 @@ pub async fn security_middleware(
         return response;
     }
     let mut response = next.run(request).await;
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        response = (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error":"请求超过网页端大小限制，请减少导入内容或提高 PASS_WEB_MAX_BODY_BYTES 配置"
+            })),
+        )
+            .into_response();
+    }
     apply_security_headers(response.headers_mut(), is_api);
     response
 }
@@ -415,6 +449,48 @@ mod tests {
             .0,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[test]
+    fn authenticated_mode_enforces_configured_host_and_requires_origin_for_cookie_writes() {
+        let config = HttpSecurityConfig {
+            auth_enabled: true,
+            allowed_hosts: vec!["pk.xbz.app".into()],
+            allowed_origins: vec!["https://pk.xbz.app".into()],
+        };
+        let mut host = HeaderMap::new();
+        host.insert(header::HOST, HeaderValue::from_static("attacker.invalid"));
+        assert_eq!(
+            validate_request_host_and_origin(&Method::GET, "/", &host, &config)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let mut cookie_write = HeaderMap::new();
+        cookie_write.insert(header::HOST, HeaderValue::from_static("pk.xbz.app"));
+        cookie_write.insert(
+            header::COOKIE,
+            HeaderValue::from_static("pass_session=test"),
+        );
+        assert_eq!(
+            validate_request_host_and_origin(&Method::POST, "/api/logout", &cookie_write, &config,)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        cookie_write.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://pk.xbz.app"),
+        );
+        assert!(validate_request_host_and_origin(
+            &Method::POST,
+            "/api/logout",
+            &cookie_write,
+            &config,
+        )
+        .is_ok());
     }
 
     #[test]

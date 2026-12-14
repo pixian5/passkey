@@ -13,14 +13,14 @@ object AndroidVault {
 
     fun exists(context: Context) = file(context).baseFile.exists()
 
-    fun load(context: Context, password: String): JSONObject =
+    @Synchronized fun load(context: Context, password: String): JSONObject =
         AndroidVaultCrypto.decrypt(String(file(context).readFully(), Charsets.UTF_8), password)
 
     fun index(context: Context): JSONObject =
         if (exists(context)) AndroidVaultCrypto.readIndex(String(file(context).readFully(), Charsets.UTF_8))
         else JSONObject().put("accounts", org.json.JSONArray())
 
-    fun save(context: Context, payload: JSONObject, password: String) {
+    @Synchronized fun save(context: Context, payload: JSONObject, password: String) {
         val encoded = AndroidVaultCrypto.encrypt(payload, password).toByteArray(Charsets.UTF_8)
         val target = file(context)
         if (exists(context)) {

@@ -54,6 +54,15 @@ test("fresh desktop/Web distribution links every UI module, including new transi
       pathToFileURL(path.join(app, "dist/src/main.js")).href,
     ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     assert.equal(result.trim(), "linked");
+
+    // 干净分发的 Chrome 管理适配器也要能链接，不能依赖工作区遗留模块。
+    const extension = path.join(root, "apps/extension_chrome_web");
+    assert.equal(fs.existsSync(path.join(extension, "web_login.js")), true);
+    const extensionResult = execFileSync(process.execPath, [
+      "--experimental-vm-modules", "--input-type=module", "-e", linkScript,
+      pathToFileURL(path.join(extension, "adapter.js")).href,
+    ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    assert.equal(extensionResult.trim(), "linked");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

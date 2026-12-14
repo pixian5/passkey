@@ -747,6 +747,29 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self._handle_options()
 
+    def handle_expect_100(self) -> bool:
+        """在客户端发送大请求体前直接返回 413，避免超限载荷占用网络和内存。"""
+        if self.command == "PUT" and self.path.split("?", 1)[0] in {
+            "/v1/sync/payload",
+            "/v2/sync/state",
+        }:
+            try:
+                content_length = int(self.headers.get("Content-Length", "-1"))
+            except ValueError:
+                content_length = -1
+            if content_length > self.server.config.max_body_bytes:
+                self.server.record_error()
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {
+                        "error": "PAYLOAD_TOO_LARGE",
+                        "message": f"请求体不能超过 {self.server.config.max_body_bytes} 字节。",
+                    },
+                )
+                self.close_connection = True
+                return False
+        return super().handle_expect_100()
+
     def log_message(self, format: str, *args: Any) -> None:
         LOGGER.info("%s - %s", self.address_string(), format % args)
 

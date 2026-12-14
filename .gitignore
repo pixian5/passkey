@@ -24,6 +24,8 @@ DerivedData/
 .gradle/
 apps/android_credential_provider/build/
 apps/android_credential_provider/app/build/
+apps/android_credential_provider/app/.cxx/
+apps/android_credential_provider/app/.externalNativeBuild/
 
 # Language dependencies and local environments
 node_modules/

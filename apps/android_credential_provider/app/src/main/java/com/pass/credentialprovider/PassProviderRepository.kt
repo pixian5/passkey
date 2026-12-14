@@ -10,6 +10,8 @@ import androidx.credentials.provider.BeginGetCredentialOption
 import androidx.credentials.provider.BeginGetCredentialRequest
 import androidx.credentials.provider.BeginGetCredentialResponse
 import androidx.credentials.provider.BeginGetPasswordOption
+import androidx.credentials.provider.BeginGetPublicKeyCredentialOption
+import androidx.credentials.provider.PublicKeyCredentialEntry
 import androidx.credentials.provider.CreateEntry
 import androidx.credentials.provider.PasswordCredentialEntry
 import androidx.credentials.provider.ProviderClearCredentialStateRequest
@@ -43,7 +45,8 @@ object PassProviderRepository {
         context: Context,
         request: BeginCreateCredentialRequest,
     ): BeginCreateCredentialResponse {
-        if (request.type != androidx.credentials.PasswordCredential.TYPE_PASSWORD_CREDENTIAL) {
+        if (request.type != androidx.credentials.PasswordCredential.TYPE_PASSWORD_CREDENTIAL &&
+            request.type != androidx.credentials.PublicKeyCredential.TYPE_PUBLIC_KEY_CREDENTIAL) {
             return BeginCreateCredentialResponse()
         }
         Log.i(TAG, "beginCreateCredential type=${request.type}")
@@ -82,12 +85,8 @@ object PassProviderRepository {
                 "demoAccounts=${allAccounts.size} callingPackage=$callingPackage",
         )
 
-        if (allAccounts.isEmpty() || passwordOptions.isEmpty()) {
-            return BeginGetCredentialResponse()
-        }
-
         // Bind entries to each password option (required by PasswordCredentialEntry.Builder).
-        val entries = buildList {
+        val entries = buildList<androidx.credentials.provider.CredentialEntry> {
             passwordOptions.forEachIndexed { optionIndex, option ->
                 val candidates = filterAccountsForOption(allAccounts, option)
                 candidates.forEachIndexed { accountIndex, account ->
@@ -98,6 +97,29 @@ object PassProviderRepository {
                         requestCode = 2000 + optionIndex * 1000 + accountIndex,
                         callingPackage = callingPackage,
                     )?.let { add(it) }
+                }
+            }
+            request.beginGetCredentialOptions.filterIsInstance<BeginGetPublicKeyCredentialOption>().forEachIndexed { optionIndex, option ->
+                val query = JSONObject(option.requestJson)
+                val rp = query.optString("rpId").lowercase()
+                val allowed = query.optJSONArray("allowCredentials") ?: JSONArray()
+                val index = AndroidVault.index(context).optJSONArray("passkeys") ?: JSONArray()
+                for (i in 0 until index.length()) {
+                    val key = index.getJSONObject(i)
+                    val id = key.optString("credentialIdB64u")
+                    if (key.optString("rpId") != rp || (allowed.length() > 0 &&
+                        !(0 until allowed.length()).any { allowed.getJSONObject(it).optString("id") == id })) continue
+                    val intent = Intent(context, PassCredentialSettingsActivity::class.java).apply {
+                        action = "com.pass.credentialprovider.GET_PASSKEY"
+                        data = android.net.Uri.parse("pass://passkey/$id?option=$optionIndex")
+                        putExtra(EXTRA_ACTION, ACTION_GET)
+                        putExtra(EXTRA_ACCOUNT_ID, id)
+                        putExtra("pass.kind", "public-key")
+                    }
+                    val pending = PendingIntent.getActivity(context, 30000 + optionIndex * 1000 + i, intent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+                    add(PublicKeyCredentialEntry.Builder(context, key.optString("userName").ifEmpty { rp }, pending, option)
+                        .setDisplayName(key.optString("displayName").ifEmpty { rp }).build())
                 }
             }
         }

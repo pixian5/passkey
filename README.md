@@ -6,7 +6,7 @@
 
 ## 当前开发进度
 
-版本 `2.2.9`。本轮修复网页历史与主库提交不一致、并发解锁覆盖改密、失败命令恢复超时锁定前秘密等问题；扩展和桌面更多写入口加入业务版本保护。历史载荷分条加密、轻量索引随主库原子提交，迁移前备份旧存储。前端 342 项、桌面 65 项、网页 42 项和同步服务 46 项测试通过；Linux 隔离复核、完整持续集成和容器验收通过。服务器保持已安装的 2.2.8，全部自动部署继续关闭。[详细开发进度](docs/20261214-1955-当前开发进度-GPT-6.md)
+版本 `2.3.1`。网页端已加入会话登录和用户隔离，修复空闲超时后解锁立即再锁定的问题；本机前端 344 项、网页 45 项（2 项按设计忽略）、同步服务 47 项、Android（安卓）单元测试 10 项及调试包构建通过。腾讯云 Ubuntu 上完成 2.3.1 隔离构建、手动升级和公网会话、租户、锁定验收。自动部署保持关闭。[详细开发进度](docs/20261215-0316-当前开发进度-GPT-6.md)
 
 此前 `2.2.4` 修复了跨平台构建与本地持久化。
 1. **管理页构建完整性**：`prepare:dist` 复制完整 `src`，修复遗漏 `app_version.js` 导致桌面/Web 页面无法启动；新增干净构建的 ESM 依赖图链接回归。
@@ -15,11 +15,11 @@
 
 此前里程碑回顾：**2.2.2 Web 表现层去重、删除影响计算与补偿队列调度解耦**（剥离 `dedup.js` 与 `sync_outbox_scheduler.js`，Node 单测 327 用例）；**2.1.1 Web 表现层实体排序与列表位移解耦**（扩充 `vault_filters.js`，Node 单测 254 用例）；**2.1.0 Web 表现层同步预览与差异裁决比对解耦**（剥离 `sync_preview.js`，Node 单测 249 用例）；**2.0.9 本地存储 Revision 乐观并发锁与三端 CAS 契约对齐**（Tauri SQLite、Pass Web 与扩展统一 `businessRevision` 递增与 `LOCAL_CHANGED` 守卫）；**2.0.8 Web 表现层模态弹窗与异步确认框解耦**（剥离 `dialog.js` 与 `ModalEscapeHandler`，Node 单测 240 用例）；**2.0.7 Web 表现层响应式 Store 与选择模型拆分**（剥离 `store.js` 与 `SelectionModel`，Node 单测 234 用例）；**2.0.6 Web 表现层工具集与过滤逻辑拆分**（剥离 `ui_utils.js` 与 `vault_filters.js`，Node 单测 228 用例）；**2.0.5 Web 表现层算法解耦**（剥离 `totp.js`，RFC 6238 与 Protobuf 单测闭环）；**2.0.4 Web 界面通信切面解耦与深色模式**（新建 `adapter.js` 抽象 PassClientAdapter，72 命令契约 100% 保持；引入深浅自适应变量）；**2.0.3 双端并发 CAS 混沌测试与 WebDAV ETag 防御**；**2.0.2 / 2.0.1 零警告与门禁加固**；**2.0.0 核心库 Clippy 零警告**。
 
-腾讯云 Linux（操作系统）网页端 2.2.8 此前已按用户要求手动安装，服务器后端 28 项测试和 12 组实际安装验收通过，正式实例保持空库；本机访问需保持加密隧道连接。[安装记录](docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)
+腾讯云网页端当前运行 2.3.1，使用 `pk.xbz.app` 经 Cloudflare Tunnel（Cloudflare 隧道）访问。管理员保险库确认为空，两个验收租户已清除并留有受限权限备份；历史过程见[2.2.8 安装记录](docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)，当前状态见[2.3.1 域名与服务器验收](docs/20261215-0316-腾讯云手动升级与域名验收-GPT-6.md)。
 
 ## 下一步待实现
 
-下一步关注更大数据量的历史总占用和同步上限、桌面后台同步与本地操作交错回归。服务器更新需用户明确指令；macOS 与手机实体交互验收搁置，桌面 2 图形验收暂缓，自动部署继续关闭。[下一步计划](docs/20261214-1955-下一步待实现-GPT-6.md)
+下一步关注历史文件占用增长和更大数据量回归，并补扩展后台同步与本地操作交错测试。服务器后续更新需要用户明确指令；macOS 与手机实体交互验收继续搁置，桌面 2 图形验收暂缓，自动部署保持关闭。[下一步计划](docs/20261215-0316-下一步待实现-GPT-6.md)
 
 2.2.8 补齐 Chrome（浏览器）新版管理桥与后台统一锁，工作区及敏感设置使用后台主密码保护的数据密钥，迁移先保留加密恢复点并删除旧裸密钥；本地 340 项测试与真实浏览器复制存储后主密码解锁验收通过。[修复记录](docs/20261213-1100-Chrome统一锁与工作区密钥迁移-GPT-6.md)
 
@@ -30,14 +30,14 @@
 | 入口 | 路径 | 当前角色 | 主要限制 |
 | --- | --- | --- | --- |
 | Tauri 桌面 | [`apps/codex-tauri`](apps/codex-tauri/README.md) | Windows / macOS / Linux 统一桌面壳，主力管理 UI | Touch ID（指纹识别）仅 macOS；同一目录限制一个写实例 |
-| Docker Web | [`apps/pass-web`](apps/pass-web/README.md) | 无 GUI / Ubuntu / Docker 浏览器管理面 | 单用户 vault；同一数据目录只允许一个写实例 |
+| Docker Web | [`apps/pass-web`](apps/pass-web/README.md) | 无 GUI / Ubuntu / Docker 浏览器管理面 | 配置网页登录后按用户 UUID 隔离保险库；未配置时为单保险库；同一目录只允许一个写实例 |
 | Chrome Web 扩展 | [`apps/extension_chrome_web`](apps/extension_chrome_web/README.md) | 正式 Chrome MV3 扩展，含管理页、自动填充、WebAuthn 和后台同步 | 不提供系统指纹解锁；SSH 创建服务只保存草稿 |
 | 扩展共享层 | [`apps/extension_shared`](apps/extension_shared/README.md) | popup、content script、background、WebAuthn、Firefox/Safari 共享源码 | 改源码后必须重新构建并刷新平台壳层 |
 | Rust Core | [`core/pass_core`](core/pass_core/README.md) | V2 合并、领域类型、CSV、同步契约与 FFI | `pass-storage` 仍是候选规范化 DDL，主端未执行 |
 | 自建同步服务 | [`apps/sync_server_ubuntu`](apps/sync_server_ubuntu/README.md) | Ubuntu Python 同步服务，提供 V2 state/version/audit/restore API | 服务端只存快照和版本，不做业务合并 |
 | macOS 平台模块 | [`apps/app_macos`](apps/app_macos/README.md) | AutoFill、Credential Exchange、旧 SwiftUI 与迁移参考 | 不再作为跨桌面主端 |
 | Firefox / Safari 壳 | [`apps/extension_firefox`](apps/extension_firefox/README.md)、[`apps/extension_safari`](apps/extension_safari/README.md) | 基于共享扩展代码的浏览器壳层 | 未纳入三端命令矩阵，不能宣称与 Chrome 管理能力等价 |
-| Android Provider（凭据提供者） | [`apps/android_credential_provider`](apps/android_credential_provider/README.md) | Android 14+ 主密码保险库、V2 包导入与系统密码结果 | 手机交互未实测；通行密钥、域关联与自动同步待后续范围 |
+| Android Provider（凭据提供者） | [`apps/android_credential_provider`](apps/android_credential_provider/README.md) | Android 14+ 主密码保险库、Credential Manager 密码/通行密钥路径、域关联校验和可选定期同步 | 真实系统交互、RP（依赖方）兼容与设备同步尚未实测；Credential Exchange（凭据交换）未实现 |
 
 ## 目录结构
 
@@ -125,7 +125,7 @@ CARGO_TARGET_DIR="$TASK_CARGO_TARGET_DIR" node js/check_merge_parity.mjs
 - Chrome WebDAV 已接入后台统一调度；不要再把 Chrome 写成未接入 WebDAV。
 - Firefox、Safari、Android 和旧 SwiftUI 不是三端管理面等价实现。
 - Chrome 内容脚本的账号选择和保存/更新确认浮窗使用 closed Shadow DOM + manual Popover，支持拖动；保存/更新确认不会自动消失。
-- Docker Web 是单用户、单写实例 vault，不是多用户服务。
+- Docker Web 配置 `PASS_WEB_USERS_FILE` 和 `PASS_WEB_REQUIRE_AUTH=1` 后提供网页登录与多租户保险库隔离；不配置网页登录时仍是单保险库模式，同一数据目录仅允许一个写实例。
 - WebDAV 只有 ETag/If-Match，没有自建服务器的版本列表、审计和恢复接口。
 - 软件 Passkey 私钥可同步，不等价于硬件认证器不可导出的安全属性。
 

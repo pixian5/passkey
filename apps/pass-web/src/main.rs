@@ -1,5 +1,6 @@
 mod history_store;
 mod http_security;
+mod web_auth;
 
 use aes_gcm::{
     aead::{Aead, KeyInit},
@@ -73,13 +74,55 @@ const SYNC_OUTBOX_MAX_DELAY_MS: i64 = 60 * 60 * 1_000;
 
 #[derive(Clone)]
 struct AppState {
+    default_vault: Option<VaultRuntime>,
+    auth: Option<Arc<web_auth::WebAuth>>,
+    tenants: Arc<Mutex<BTreeMap<String, VaultRuntime>>>,
+    data_root: PathBuf,
+    auth_token: String,
+    static_dir: PathBuf,
+}
+
+#[derive(Clone)]
+struct VaultRuntime {
     vault: Arc<Mutex<Vault>>,
     unlock_throttle: Arc<UnlockThrottle>,
     /// 串行处理昂贵的解锁验证，防止并发请求同时绕过失败退避。
     unlock_gate: Arc<Mutex<()>>,
-    auth_token: String,
-    static_dir: PathBuf,
     _instance_guard: Arc<InstanceGuard>,
+}
+
+impl VaultRuntime {
+    fn open(dir: PathBuf) -> Result<Self, String> {
+        let instance_guard = Arc::new(acquire_instance_guard(&dir)?);
+        Ok(Self {
+            vault: Arc::new(Mutex::new(Vault::open(dir)?)),
+            unlock_throttle: Arc::new(UnlockThrottle::new()),
+            unlock_gate: Arc::new(Mutex::new(())),
+            _instance_guard: instance_guard,
+        })
+    }
+}
+
+impl AppState {
+    fn runtime(&self, headers: &HeaderMap) -> Result<VaultRuntime, String> {
+        if let Some(auth) = &self.auth {
+            let (user, _) = auth.resolve(headers, true)?;
+            let mut tenants = self.tenants.lock().map_err(|_| "租户状态不可用")?;
+            if let Some(runtime) = tenants.get(&user.id) {
+                return Ok(runtime.clone());
+            }
+            // 目录只取自服务端验证过的用户 UUID，任何客户端路径或租户标识都不能覆盖它。
+            let runtime = VaultRuntime::open(self.data_root.join("tenants").join(&user.id))?;
+            tenants.insert(user.id, runtime.clone());
+            Ok(runtime)
+        } else if authorized(headers, &self.auth_token) {
+            self.default_vault
+                .clone()
+                .ok_or_else(|| "保险库不可用".into())
+        } else {
+            Err("未授权，请登录或配置 Web 访问令牌".into())
+        }
+    }
 }
 
 struct InstanceGuard {
@@ -469,7 +512,7 @@ fn load_or_create_raw_key(dir: &FsPath) -> Result<[u8; 32], String> {
     }
     let mut key = [0; 32];
     rand::thread_rng().fill_bytes(&mut key);
-    fs::write(&path, key).map_err(|e| format!("写入 Web vault 密钥失败：{e}"))?;
+    write_private_atomic(dir, KEY_FILE, &key)?;
     private_file(&path);
     Ok(key)
 }
@@ -493,9 +536,14 @@ fn write_private_atomic(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<(), St
     let path = dir.join(name);
     // 临时名不重复目标文件名，降低 Windows 深层备份路径触及长度上限的概率。
     let temp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(&temp)
         .map_err(|e| format!("创建 {name} 临时文件失败：{e}"))?;
     file.write_all(bytes)
@@ -536,10 +584,14 @@ fn replace_private_file(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
 fn write_private_staged(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<(), String> {
     private_dir_result(dir)?;
     let path = dir.join(name);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(&path)
         .map_err(|e| format!("创建 {name} 暂存文件失败：{e}"))?;
     file.write_all(bytes)
@@ -1153,6 +1205,7 @@ impl Vault {
                 &item.payload,
             )?;
         }
+        history_store::enforce_disk_budget(&self.dir, &mut next_index);
         let mut next_data = self.data.clone();
         next_data.business_revision = next_revision;
         next_data.history_index = Some(next_index.clone());
@@ -1242,7 +1295,8 @@ impl Vault {
         self.staged_history.clear();
         self.locked = false;
         self.state_epoch = self.state_epoch.wrapping_add(1);
-        self.touch();
+        // 成功认证本身就是新活动，不能先用解锁前的旧时间再次触发超时锁定。
+        self.last_activity_ms = now_ms();
         history_store::gc_unreferenced_files(&self.dir, &self.history_index);
         Ok(())
     }
@@ -1256,7 +1310,7 @@ impl Vault {
         let _ = verify_web_lock_password(&self.data.lock, password)?;
         self.protect_key(password)?;
         self.locked = false;
-        self.touch();
+        self.last_activity_ms = now_ms();
         Ok(())
     }
     fn payload(&self) -> SyncPayload {
@@ -1627,7 +1681,7 @@ fn record_sync_outbox_failure(
         attempts,
         next_retry_at_ms: now.saturating_add(sync_outbox_retry_delay_ms(attempts)),
         last_error: error.into(),
-        status: if attempts >= SYNC_OUTBOX_MAX_ATTEMPTS {
+        status: if attempts >= SYNC_OUTBOX_MAX_ATTEMPTS || !classify_sync_error(error).1 {
             "paused"
         } else {
             "pendingRetry"
@@ -1746,6 +1800,8 @@ fn classify_sync_error(error: &str) -> (&'static str, bool) {
         ("AUTH_REQUIRED", false)
     } else if text.contains("HTTP 403") || text.contains("AUTH_FORBIDDEN") {
         ("AUTH_FORBIDDEN", false)
+    } else if text.contains("HTTP 413") || text.contains("SYNC_PAYLOAD_TOO_LARGE") {
+        ("PAYLOAD_TOO_LARGE", false)
     } else if text.contains("解密") || text.contains("密钥") {
         ("DECRYPT_FAILED", false)
     } else if text.contains("SCHEMA") || text.contains("JSON") || text.contains("PAYLOAD") {
@@ -2044,6 +2100,8 @@ fn self_hosted_put(
     let url = format!("{}/v2/sync/state", sync_base_url(base)?);
     let mut headers = auth_headers(token)?;
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    // 先让服务器按 Content-Length 判断上限，超限时不要发送完整密文载荷。
+    headers.insert("Expect", HeaderValue::from_static("100-continue"));
     headers.insert(
         "Idempotency-Key",
         HeaderValue::from_str(idempotency_key.trim())
@@ -2076,6 +2134,9 @@ fn self_hosted_put(
         return Err("PRECONDITION_FAILED".into());
     }
     if !response.status().is_success() {
+        if response.status() == ReqwestStatusCode::PAYLOAD_TOO_LARGE {
+            return Err(format!("SYNC_PAYLOAD_TOO_LARGE: 同步包 {} 字节超过服务器请求上限；本地数据已保留，请提高 PASS_SYNC_MAX_BODY_BYTES 后手动重试", body.len()));
+        }
         return Err(format!(
             "推送同步状态失败 HTTP {}：{}",
             response.status().as_u16(),
@@ -5389,16 +5450,15 @@ async fn invoke(
     Path(command): Path<String>,
     Json(args): Json<Value>,
 ) -> Response {
-    if !authorized(&headers, &state.auth_token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error":"未授权，请配置 Web 访问令牌"})),
-        )
-            .into_response();
-    }
-    let vault = state.vault.clone();
-    let throttle = state.unlock_throttle.clone();
-    let unlock_gate = state.unlock_gate.clone();
+    let runtime = match state.runtime(&headers) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":error}))).into_response()
+        }
+    };
+    let vault = runtime.vault;
+    let throttle = runtime.unlock_throttle;
+    let unlock_gate = runtime.unlock_gate;
     let command_for_worker = command.clone();
     let result = tokio::task::spawn_blocking(move || {
         if command_for_worker == "lock_unlock" {
@@ -5447,7 +5507,7 @@ async fn invoke(
                 check_unlock_epoch(&live, epoch)?;
                 live.protect_key(&password)?;
                 live.locked = false;
-                live.touch();
+                live.last_activity_ms = now_ms();
                 throttle.record_success();
                 return Ok(live.lock_public_state());
             }
@@ -5522,6 +5582,58 @@ async fn health() -> Json<Value> {
     Json(json!({"ok":true,"service":"pass-web","version":env!("CARGO_PKG_VERSION")}))
 }
 
+async fn session(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(auth) = state.auth else {
+        return Json(json!({"enabled":false})).into_response();
+    };
+    match auth.resolve(&headers, false) {
+        Ok((user, csrf)) => Json(json!({"enabled":true,"authenticated":true,
+            "username":user.username,"csrf":csrf}))
+        .into_response(),
+        Err(_) => Json(json!({"enabled":true,"authenticated":false})).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginInput {
+    username: String,
+    password: String,
+}
+
+async fn login(State(state): State<AppState>, Json(input): Json<LoginInput>) -> Response {
+    let Some(auth) = state.auth else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let cookie_auth = auth.clone();
+    match tokio::task::spawn_blocking(move || auth.login(&input.username, &input.password)).await {
+        Ok(Ok((token, csrf))) => (
+            [(header::SET_COOKIE, cookie_auth.cookie(&token))],
+            Json(json!({"ok":true,"csrf":csrf})),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"登录失败，请核对用户名和密码，频繁尝试请稍后重试"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(auth) = state.auth else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if auth.resolve(&headers, true).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    auth.logout(&headers);
+    (
+        [(header::SET_COOKIE, auth.cookie(""))],
+        Json(json!({"ok":true})),
+    )
+        .into_response()
+}
+
 async fn static_file(State(state): State<AppState>, uri: Uri) -> Response {
     let rel = uri.path().trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
@@ -5554,6 +5666,22 @@ async fn static_file(State(state): State<AppState>, uri: Uri) -> Response {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::args().nth(1).as_deref() == Some("--add-user") {
+        use std::io::Read;
+        let args: Vec<_> = env::args().collect();
+        if args.len() != 4 {
+            return Err("用法：pass-web --add-user 用户配置文件 用户名，密码从标准输入读取".into());
+        }
+        let mut password = Zeroizing::new(String::new());
+        std::io::stdin().take(4097).read_to_string(&mut password)?;
+        let password = password
+            .strip_suffix("\r\n")
+            .or_else(|| password.strip_suffix('\n'))
+            .unwrap_or(&password);
+        let id = web_auth::create_user(FsPath::new(&args[2]), &args[3], password)?;
+        println!("WEB_USER_CREATED {id}");
+        return Ok(());
+    }
     let data_dir = PathBuf::from(env::var("PASS_WEB_DATA_DIR").unwrap_or_else(|_| "./data".into()));
     let static_dir = PathBuf::from(
         env::var("PASS_WEB_STATIC_DIR").unwrap_or_else(|_| "../codex-tauri/dist".into()),
@@ -5564,6 +5692,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|x| x.parse().ok())
         .unwrap_or(53335);
     let token = env::var("PASS_WEB_AUTH_TOKEN").unwrap_or_default();
+    let users_path = env::var("PASS_WEB_USERS_FILE")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let secure_cookie = env::var("PASS_WEB_COOKIE_SECURE").as_deref() != Ok("0");
+    let auth = users_path
+        .map(|path| web_auth::WebAuth::load(FsPath::new(&path), secure_cookie).map(Arc::new))
+        .transpose()?;
     let trusted_loopback_proxy = matches!(
         env::var("PASS_WEB_TRUSTED_LOOPBACK_PROXY").ok().as_deref(),
         Some("1") | Some("true") | Some("TRUE")
@@ -5572,7 +5707,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::var("PASS_WEB_REQUIRE_AUTH").ok().as_deref(),
         Some("1") | Some("true") | Some("TRUE")
     );
-    validate_startup_security(&host, &token, trusted_loopback_proxy, require_auth)?;
+    validate_startup_security(
+        &host,
+        if auth.is_some() {
+            "session-auth"
+        } else {
+            &token
+        },
+        trusted_loopback_proxy,
+        require_auth,
+    )?;
+    if auth.is_some() && !secure_cookie && !is_loopback_bind_host(&host) {
+        return Err("非回环网页登录必须启用 Secure Cookie 并通过 HTTPS 代理访问".into());
+    }
     // 尽早打印版本：即使后续 vault 打开失败，也能从日志确认跑的是哪一份构建。
     println!(
         "[Pass v{}] pass-web starting: data_dir={} static_dir={}",
@@ -5580,20 +5727,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         data_dir.display(),
         static_dir.display()
     );
-    let instance_guard = Arc::new(acquire_instance_guard(&data_dir)?);
-    let auth_enabled = !token.trim().is_empty();
+    let default_vault = if auth.is_none() {
+        Some(VaultRuntime::open(data_dir.clone())?)
+    } else {
+        None
+    };
+    let auth_enabled = auth.is_some() || !token.trim().is_empty();
     let security_config = HttpSecurityConfig::from_env(auth_enabled);
     let max_body_bytes = max_body_bytes_from_env();
     let state = AppState {
-        vault: Arc::new(Mutex::new(Vault::open(data_dir)?)),
-        unlock_throttle: Arc::new(UnlockThrottle::new()),
-        unlock_gate: Arc::new(Mutex::new(())),
+        default_vault,
+        auth,
+        tenants: Arc::new(Mutex::new(BTreeMap::new())),
+        data_root: data_dir,
         auth_token: token,
         static_dir,
-        _instance_guard: instance_guard,
     };
     let app = Router::new()
         .route("/healthz", get(health))
+        .route("/api/session", get(session))
+        .route(
+            "/api/login",
+            post(login).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/api/logout", post(logout))
         .route("/api/invoke/:command", post(invoke))
         .fallback(any(static_file))
         .with_state(state)
@@ -6680,6 +6837,43 @@ mod tests {
         assert!(finish_verified_unlock(&mut vault, captured_epoch, verified_key).is_err());
         assert!(vault.key.is_none());
         assert!(vault.data.accounts.is_empty());
+        drop(vault);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verified_unlock_after_idle_timeout_refreshes_activity_before_lock_check() {
+        let dir = std::env::temp_dir().join(format!("pass-web-idle-unlock-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        run_local_command(&mut vault, "lock_enable",
+            json!({"password":"idle-master","confirm":"idle-master","lockPolicy":"idleTimeout","idleLockMinutes":1})).unwrap();
+        run_local_command(
+            &mut vault,
+            "create_folder",
+            json!({"name":"preserved-after-idle"}),
+        )
+        .unwrap();
+        vault.last_activity_ms = now_ms() - 120_000;
+        vault.maybe_lock();
+        assert!(vault.key.is_none());
+        let epoch = vault.state_epoch;
+        let key = unwrap_vault_key("idle-master", vault.key_wrapper.as_ref().unwrap()).unwrap();
+        let state = finish_verified_unlock(&mut vault, epoch, key).unwrap();
+        assert_eq!(state["locked"], false);
+        assert!(vault.last_activity_ms >= now_ms() - 5_000);
+        let state = run_local_command(&mut vault, "get_app_state", json!({})).unwrap();
+        assert!(state["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|folder| folder["name"] == "preserved-after-idle"));
+        // 直接命令解锁也必须刷新过期时间，不能只修复 HTTP 解锁分支。
+        vault.last_activity_ms = now_ms() - 120_000;
+        vault.maybe_lock();
+        let state = run_local_command(&mut vault, "lock_unlock", json!({"password":"idle-master"}))
+            .unwrap();
+        assert_eq!(state["locked"], false);
+        assert!(!vault.is_locked());
         drop(vault);
         fs::remove_dir_all(dir).unwrap();
     }

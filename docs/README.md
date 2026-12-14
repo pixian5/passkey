@@ -1,6 +1,6 @@
 # 文档索引
 
-全目录逐项说明见根目录[文档索引](../文档索引.md)。最新见[Web 历史与并发修复](20261214-1955-Web历史原子提交与并发解锁修复-GPT-6.md)、[当前开发进度](20261214-1955-当前开发进度-GPT-6.md)和[下一步待实现](20261214-1955-下一步待实现-GPT-6.md)。[腾讯云网页安装验收](20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)仍描述服务器的 2.2.8 安装；此前[综合验收](20261213-0410-故障恢复性能与开发部署验收-GPT-6.md)和[整体分析](20261212-2356-项目整体分析与开发测试优先级-GPT-6.md)保留为历史阶段记录。
+全目录逐项说明见根目录[文档索引](../文档索引.md)。最新见[腾讯云手动升级与域名验收](20261215-0316-腾讯云手动升级与域名验收-GPT-6.md)、[当前开发进度](20261215-0316-当前开发进度-GPT-6.md)和[下一步待实现](20261215-0316-下一步待实现-GPT-6.md)。[20261213-1437 安装记录](20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)保留为 2.2.8 历史记录。
 
 部署策略以用户最新要求为准：[后续禁止自动部署](20261213-1038-停用自动部署与手动发布约定-GPT-6.md)。
 
@@ -51,7 +51,7 @@
 | [20261013-0153-同步服务首上线or.sbbz.tech与部署脚本两处修复-Step-5-Preview.md](20261013-0153-同步服务首上线or.sbbz.tech与部署脚本两处修复-Step-5-Preview.md) | Ubuntu 同步服务首次上线的准备清单（Token/env/证书/Secrets）、deploy.sh 两处缺陷修复、Fake IP 环境下的正确探测方式与运维速查。 |
 | [20261013-0349-扩展与macOS同步URL改写缺陷修复-Step-5-Preview.md](20261013-0349-扩展与macOS同步URL改写缺陷修复-Step-5-Preview.md) | 扩展/macOS 同步 URL 被静默改写成默认服务器的缺陷根因、5 文件修复与合并被原生 confirm 卡住的遗留。 |
 | [pass-web-docker-development-zh.md](pass-web-docker-development-zh.md) | Pass Web 的 Docker/OCI 构建、Compose、数据卷、发布、备份、回滚和排障规范。 |
-| [pass-web-three-stage-design-zh.md](pass-web-three-stage-design-zh.md) | Web 端三阶段架构；前两阶段部分落地，第三阶段多用户目标尚未完成。 |
+| [pass-web-three-stage-design-zh.md](pass-web-three-stage-design-zh.md) | Web 端三阶段早期方案；已实现网页登录与租户隔离，管理员控制台、WebAuthn 与跨进程 CAS 仍是未来目标。 |
 | [sync-protocol-contract-zh.md](sync-protocol-contract-zh.md) | 旧 V1 本地配对/op-log 设计，仅供历史追溯；当前实现不得新增 V1 端点。 |
 
 ## 审计记录

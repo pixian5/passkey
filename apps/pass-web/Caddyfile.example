@@ -1,5 +1,5 @@
 pass.example.com {
-    # /etc/pass-web/pass-web.env must set PASS_WEB_AUTH_TOKEN.  The backend
-    # rejects every API request without its matching Bearer token.
+    # 设置 PASS_WEB_USERS_FILE 启用独立用户登录和保险库。
+    # 使用 Secure Cookie，通过 HTTPS 访问；提交写接口还需会话 CSRF。
     reverse_proxy 127.0.0.1:53335
 }

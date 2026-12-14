@@ -8,7 +8,7 @@
 - TOTP/同步设置的基础数据保存
 - AES-256-GCM 加密的数据文件和独立密钥文件
 
-当前版本定位为单用户网页保险库。`PASS_WEB_AUTH_TOKEN` 是网页访问令牌，不等同于同步 Bearer Token。仅绑定 `127.0.0.1`、`localhost` 或 `::1` 时可留空；绑定局域网或公网地址时程序会拒绝启动，必须设置该令牌并通过 HTTPS 反向代理访问。Docker 默认只发布宿主机回环端口，因此显式设置 `PASS_WEB_TRUSTED_LOOPBACK_PROXY=1` 保持一条命令本地启动；一旦把 `PASS_WEB_BIND_ADDRESS` 改为局域网或公网地址，必须把该值改为 `0` 并设置 `PASS_WEB_AUTH_TOKEN`。启动时会打开 `/data/pass-web-instance.lock` 并持有内核排他文件锁，拒绝同一数据目录的第二个写实例；文件中的 PID/nonce 仅供诊断，它仍没有多实例 revision/CAS。进程退出或崩溃时内核自动释放锁，遗留的普通文件不会阻止下次启动，也不需要人工删除。
+Pass Web 支持两种模式：未配置 `PASS_WEB_USERS_FILE` 时为单保险库；配置用户文件并设 `PASS_WEB_REQUIRE_AUTH=1` 后启用网页登录、安全 Cookie 和按用户 UUID 隔离的独立保险库。账户通过 `pass-web --add-user <用户文件> <用户名>` 创建，密码从标准输入读取，最多 256 个账户。公网模式应启用 Secure Cookie 并通过 HTTPS 反向代理；`PASS_WEB_AUTH_TOKEN` 是旧式网页访问令牌，不等同于同步 Bearer Token。Docker 默认只发布宿主机回环端口，并用 `PASS_WEB_TRUSTED_LOOPBACK_PROXY=1` 支持本机开发；对外服务应关闭该开关并配置网页登录。启动时通过内核文件锁拒绝同一数据目录的第二个写实例，目前没有跨进程 revision/CAS。进程退出或崩溃时内核自动释放锁，遗留普通文件不需要人工删除。
 
 ## 本机运行
 
@@ -29,14 +29,17 @@ PASS_WEB_HOST=127.0.0.1
 PASS_WEB_PORT=53335
 PASS_WEB_DATA_DIR=./data
 PASS_WEB_STATIC_DIR=../codex-tauri/dist
-PASS_WEB_AUTH_TOKEN=（仅回环监听可留空；非回环必须设置）
+PASS_WEB_AUTH_TOKEN=（单保险库的旧式访问令牌；网页登录模式不需要）
+PASS_WEB_USERS_FILE=（可选；设置后使用独立用户会话和租户保险库）
+PASS_WEB_REQUIRE_AUTH=1（公网部署必须启用）
+PASS_WEB_COOKIE_SECURE=1（HTTPS 站点的会话 Cookie 必须启用）
 PASS_WEB_TRUSTED_LOOPBACK_PROXY=0
 PASS_WEB_MAX_BODY_BYTES=33554432
 PASS_WEB_ALLOWED_HOSTS=（可信反向代理使用的主机名，逗号分隔）
 PASS_WEB_ALLOWED_ORIGINS=（允许调用 API 的完整来源，逗号分隔）
 ```
 
-网页默认检查 Host（主机）与 Origin（来源）、拒绝跨站 API（应用接口）请求，并给页面和接口加安全响应头。主密码错误会触发最长 60 秒的指数退避；解锁计算返回时检查状态代次，避免覆盖期间的改密、锁定或保存。显式允许来源不会代替访问令牌认证。
+网页默认检查 Host（主机）与 Origin（来源）、拒绝跨站 API（应用接口）请求，并给页面和接口加安全响应头。主密码错误会触发最长 60 秒的指数退避；解锁计算返回时检查状态代次，避免覆盖期间的改密、锁定或保存。显式允许来源不会代替网页登录或网页访问令牌认证。
 
 历史载荷分条加密保存在 `history/`；轻量索引与主库密文一次原子提交，成功后才回收旧载荷。旧格式首次打开或解锁前，在数据目录创建 `history-migration-backup-*` 备份；之后启用主密码也会保护备份中的裸密钥。备份和恢复需要复制完整数据目录，单独复制主库及密钥只恢复当前业务记录，不包含历史载荷。
 
@@ -47,7 +50,7 @@ cd apps/pass-web
 docker compose up -d --build
 ```
 
-默认只绑定宿主机 `127.0.0.1:53335`，Compose 以 `PASS_WEB_TRUSTED_LOOPBACK_PROXY=1` 声明这一前提，因此空 `PASS_WEB_AUTH_TOKEN` 仅用于本机开发。生产环境应在外部 `.env` 或 Docker secret 中配置已有的 Web 访问令牌，并通过 Caddy/Nginx 提供 HTTPS；将端口公开前必须将该开关设为 `0`。程序不会自动生成新的 Bearer Token。
+默认只绑定宿主机 `127.0.0.1:53335`，Compose 以 `PASS_WEB_TRUSTED_LOOPBACK_PROXY=1` 声明这一前提，因此回环本机开发可不设置访问令牌。公网部署应在外部配置中指定 `PASS_WEB_USERS_FILE`、`PASS_WEB_REQUIRE_AUTH=1`、`PASS_WEB_COOKIE_SECURE=1`，将 `PASS_WEB_TRUSTED_LOOPBACK_PROXY` 设为 `0`，并通过 Caddy/Nginx 提供 HTTPS。用户文件应限制为仅服务账户可读；程序不会自动创建首个用户。
 
 容器数据在 Docker volume `pass_web_data` 中。未启用应用锁时保留 `pass-web-vault-v1.enc` 和 `pass-web-vault-key-v1`；启用后必须保留 `pass-web-vault-v1.enc` 和 `pass-web-vault-key-wrapper-v1.json`。后者由主密码派生密钥包装 vault key，重启后必须解锁；丢失相应密钥材料将无法解密保险库。
 
@@ -57,13 +60,14 @@ docker compose up -d --build
 
 已可用：
 
-- 单用户账号、文件夹、回收站、批量恢复、撤销、重做和历史记录。
+- 用户配置启用时，保险库数据按用户 UUID 隔离；未启用时为单保险库。账号、文件夹、回收站、批量恢复、撤销、重做和历史记录均可用。
 - 加密 vault、主密码锁、同步设置与 WebDAV 偏好自动保存、同步密钥生成。
 - 自建服务器和 WebDAV 的预览、合并、云端覆盖、本地覆盖、ETag/If-Match、冲突后重新拉取并合并重试。
 - 同步包浏览器下载；导入前差异预览和确认；加密同步包解密、安全检查和字段级合并。
 - CSV 导入导出、Google Authenticator 导入、文件夹网站规则、文件夹去重、演示数据。
 - 本地安全快照、服务器版本读取和恢复、端点健康检测、SSH/创建服务草稿与凭据加密保存。
 - Docker 健康检查和浏览器 `fetch` RPC 适配。
+- 安全 Cookie 会话、来源/CSRF 校验、登录速率和请求体上限；用户管理目前使用受保护的配置文件和命令行。
 
 确实属于桌面专属或需要 Web 等价方案：
 
