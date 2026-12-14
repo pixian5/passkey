@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -6,6 +7,15 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# Windows 的 System32/bash 是 WSL 启动器，优先使用已经安装的 Git Bash。
+BASH = shutil.which("bash") if os.name != "nt" else next(
+    (str(candidate) for candidate in (
+        Path(shutil.which("git") or "").parent.parent / "bin/bash.exe",
+        Path("D:/Program Files/Git/bin/bash.exe"),
+        Path("C:/Program Files/Git/bin/bash.exe"),
+    ) if candidate.is_file()),
+    None,
+)
 SCRIPTS = [
     ROOT / "apps" / "sync_server_ubuntu" / "start.sh",
     ROOT / "apps" / "sync_server_local" / "start.sh",
@@ -39,6 +49,7 @@ class OptionalBearerScriptTests(unittest.TestCase):
         self.assertNotIn("仅显示一次", source)
         self.assertNotIn('printf \'%s\\n\' "$TOKEN"', source)
 
+    @unittest.skipUnless(BASH, "需要可用的 Bash")
     def test_rotation_writes_user_token_privately_without_echoing_it(self) -> None:
         script = ROOT / "apps" / "sync_server_ubuntu" / "rotate_token.sh"
         token = "user-supplied_+/=token"
@@ -47,18 +58,21 @@ class OptionalBearerScriptTests(unittest.TestCase):
             env = os.environ.copy()
             env["PASS_SYNC_NEW_BEARER_TOKEN"] = token
             result = subprocess.run(
-                ["bash", str(script), str(destination), "default"],
+                [BASH, script.as_posix(), destination.as_posix(), "default"],
                 cwd=ROOT,
                 env=env,
                 check=True,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
             )
             self.assertEqual(destination.read_text(encoding="utf-8"), f"default={token}\n")
-            self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+            if os.name != "nt":
+                self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
             self.assertNotIn(token, result.stdout)
             self.assertNotIn(token, result.stderr)
 
+    @unittest.skipUnless(BASH, "需要可用的 Bash")
     def test_rotation_rejects_unparseable_token_without_creating_file(self) -> None:
         script = ROOT / "apps" / "sync_server_ubuntu" / "rotate_token.sh"
         with tempfile.TemporaryDirectory() as directory:
@@ -66,11 +80,12 @@ class OptionalBearerScriptTests(unittest.TestCase):
             env = os.environ.copy()
             env["PASS_SYNC_NEW_BEARER_TOKEN"] = "invalid,token"
             result = subprocess.run(
-                ["bash", str(script), str(destination), "default"],
+                [BASH, script.as_posix(), destination.as_posix(), "default"],
                 cwd=ROOT,
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
             )
             self.assertEqual(result.returncode, 2)
             self.assertFalse(destination.exists())
@@ -113,9 +128,10 @@ class OptionalBearerScriptTests(unittest.TestCase):
         self.assertIn('HOST="${PASS_SYNC_HOST:-127.0.0.1}"', local)
         self.assertIn('HOST="${PASS_SYNC_HOST:-127.0.0.1}"', ubuntu)
 
+    @unittest.skipUnless(BASH, "需要可用的 Bash")
     def test_scripts_have_valid_shell_syntax(self) -> None:
         for script in SCRIPTS:
-            subprocess.run(["bash", "-n", str(script)], check=True, cwd=ROOT)
+            subprocess.run([BASH, "-n", script.as_posix()], check=True, cwd=ROOT)
 
     def test_direct_start_scripts_use_private_umask_and_data_directory(self) -> None:
         for script in (

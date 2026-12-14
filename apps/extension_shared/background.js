@@ -1183,7 +1183,47 @@ async function manageWorkspaceLock(payload) {
   return { ok: true };
 }
 
+const UNLOCK_FREE_ATTEMPTS = 3;
+const UNLOCK_BASE_COOLDOWN_MS = 1000;
+const UNLOCK_MAX_COOLDOWN_MS = 60_000;
+const STORAGE_KEY_UNLOCK_THROTTLE = "pass.lock.unlockThrottle.v1";
+
+async function checkUnlockThrottle() {
+  const stored = await chrome.storage.session.get([STORAGE_KEY_UNLOCK_THROTTLE]);
+  const state = stored[STORAGE_KEY_UNLOCK_THROTTLE];
+  const until = Number(state?.lockedUntilMs || 0);
+  const now = Date.now();
+  if (until > now) {
+    const waitSeconds = Math.ceil((until - now) / 1000);
+    return `主密码连续错误次数过多，请等待 ${waitSeconds} 秒后重试`;
+  }
+  return "";
+}
+
+async function recordUnlockFailure() {
+  const stored = await chrome.storage.session.get([STORAGE_KEY_UNLOCK_THROTTLE]);
+  const prev = stored[STORAGE_KEY_UNLOCK_THROTTLE] || {};
+  const failures = (Number(prev.failures) || 0) + 1;
+  let lockedUntilMs = 0;
+  if (failures > UNLOCK_FREE_ATTEMPTS) {
+    const shift = Math.min(failures - UNLOCK_FREE_ATTEMPTS - 1, 6);
+    const cooldown = Math.min(UNLOCK_BASE_COOLDOWN_MS * (2 ** shift), UNLOCK_MAX_COOLDOWN_MS);
+    lockedUntilMs = Date.now() + cooldown;
+  }
+  await chrome.storage.session.set({
+    [STORAGE_KEY_UNLOCK_THROTTLE]: { failures, lockedUntilMs },
+  });
+}
+
+async function resetUnlockThrottle() {
+  await chrome.storage.session.remove([STORAGE_KEY_UNLOCK_THROTTLE]);
+}
+
 async function unlockBackground(rawPassword) {
+  const throttleError = await checkUnlockThrottle();
+  if (throttleError) {
+    return { ok: false, enabled: true, locked: true, error: throttleError };
+  }
   const password = String(rawPassword || "");
   const stored = await chrome.storage.local.get([
     STORAGE_KEY_LOCK_ENABLED,
@@ -1195,15 +1235,21 @@ async function unlockBackground(rawPassword) {
     const old = legacy["pass.web.workspace.lock.v1"];
     if (old?.enabled) {
       const compatible = { version: 2, saltBase64: old.saltBase64, digestBase64: old.verifierBase64, iterations: old.iterations };
-      if (!await verifyLockMasterPassword(compatible, password)) return { ok: false, error: "主密码错误" };
+      if (!await verifyLockMasterPassword(compatible, password)) {
+        await recordUnlockFailure();
+        return { ok: false, error: "主密码错误" };
+      }
+      await resetUnlockThrottle();
       await manageWorkspaceLock({ action: "enable", password, confirm: password, lockPolicy: old.lockPolicy, idleLockMinutes: old.idleLockMinutes, backgroundLockDelaySeconds: old.backgroundLockDelaySeconds });
       return { ok: true, enabled: true, locked: false };
     }
     return { ok: true, enabled: false, locked: false };
   }
   if (!password || !(await verifyLockMasterPassword(credential, password))) {
+    await recordUnlockFailure();
     return { ok: false, enabled: true, locked: true, error: "主密码错误" };
   }
+  await resetUnlockThrottle();
   let activeCredential = credential;
   if (credential.version === 1) {
     const upgraded = await createLockMasterCredential(password);

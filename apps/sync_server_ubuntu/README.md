@@ -92,7 +92,7 @@ PASS_SYNC_ALLOW_OPEN=1 python3 pass_sync_server.py
 - `PASS_SYNC_LOG_LEVEL`
   - 默认 `INFO`
 - `PASS_SYNC_MAX_BODY_BYTES`
-  - 默认 `2097152`（2 MiB）
+  - 默认 `8388608`（8 MiB），超出时明确返回 413；更大保险库可通过配置提高上限
 - `PASS_SYNC_ALLOW_PLAINTEXT`
   - 默认开启（`1`），允许客户端在同步密钥为空时上传明文 `pass.sync.bundle.v2`
   - 如需强制端到端加密，设置为 `0`；此时所有客户端都必须配置 256 位同步密钥

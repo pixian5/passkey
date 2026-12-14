@@ -962,6 +962,7 @@ const confirmAccountFolder = async () => {
     await invoke("set_accounts_folders", {
       accountIds: targetIds,
       folderIds,
+      expectedRevision: state.businessRevision,
     });
     closeAccountFolderPicker();
     await refreshState();
@@ -1056,7 +1057,7 @@ const confirmFolderDelete = async () => {
   if (!target) return;
   if (els.btnConfirmFolderDelete) els.btnConfirmFolderDelete.disabled = true;
   try {
-    await invoke("delete_folder", { id: target.id });
+    await invoke("delete_folder", { id: target.id, expectedRevision: state.businessRevision });
     if (filter.type === "folder" && String(filter.id).toLowerCase() === target.id.toLowerCase()) {
       filter = { type: "all" };
     }
@@ -1077,6 +1078,7 @@ const deduplicateFolder = async (mode, accountId = null) => {
       folderId: folderDedupTarget.folderId,
       mode,
       accountId,
+      expectedRevision: state.businessRevision,
     });
     await refreshState();
     await refreshFolderDedup();
@@ -1189,13 +1191,15 @@ const reorderFolderRelative = async (sourceId, targetId, before) => {
     return false;
   }
   try {
-    await invoke("reorder_folders", { orderedIds: plan.orderedIds });
+    await invoke("reorder_folders", { orderedIds: plan.orderedIds, expectedRevision: state.businessRevision });
     state.folders = plan.folders;
     renderFolders();
     applySidebarActive();
     toastSuccess("文件夹顺序已更新");
+    refreshState().catch(() => {});
     return true;
   } catch (err) {
+    if (String(err).includes("LOCAL_CHANGED")) await refreshState().catch(() => {});
     toastError(`文件夹排序失败：${err}`);
     return false;
   }
@@ -1228,7 +1232,12 @@ const reorderAccountRelative = async (sourceId, targetId, before) => {
     return false;
   }
   try {
-    await invoke("reorder_accounts", { orderedIds: plan.orderedIds, pinned: plan.pinned, scopeId });
+    await invoke("reorder_accounts", {
+      orderedIds: plan.orderedIds,
+      pinned: plan.pinned,
+      scopeId,
+      expectedRevision: state.businessRevision,
+    });
     if (!plan.pinned && scopeId === "all") {
       state.allRegularAccountIds = plan.orderedIds;
     } else if (!plan.pinned) {
@@ -1242,6 +1251,7 @@ const reorderAccountRelative = async (sourceId, targetId, before) => {
     refreshState().catch(() => {});
     return true;
   } catch (err) {
+    if (String(err).includes("LOCAL_CHANGED")) await refreshState().catch(() => {});
     toastError(`账号排序失败：${err}`);
     return false;
   }
@@ -1473,7 +1483,7 @@ const togglePinAccount = async (account) => {
   try {
     const id = accountRecordId(account) || accountKey(account);
     const wasPinned = isPinnedAccount(account);
-    await invoke("toggle_account_pin", { id });
+    await invoke("toggle_account_pin", { id, expectedRevision: state.businessRevision });
     await refreshState();
     toastSuccess(wasPinned ? "已取消置顶" : "已置顶");
   } catch (err) {
@@ -1485,7 +1495,7 @@ const setAccountsPinned = async (accounts, pinned) => {
   const ids = accounts.map((account) => accountRecordId(account) || accountKey(account));
   if (!ids.length) return;
   try {
-    await invoke("set_accounts_pinned", { accountIds: ids, pinned });
+    await invoke("set_accounts_pinned", { accountIds: ids, pinned, expectedRevision: state.businessRevision });
     await refreshState();
     toastSuccess(pinned ? `已置顶 ${ids.length} 个账号` : `已取消置顶 ${ids.length} 个账号`);
   } catch (err) {
@@ -1502,7 +1512,7 @@ const softDeleteAccounts = async (accounts) => {
     return;
   }
   try {
-    await invoke("soft_delete_accounts", { accountIds: ids });
+    await invoke("soft_delete_accounts", { accountIds: ids, expectedRevision: state.businessRevision });
     clearAccountSelection();
     await refreshState();
     toastSuccess(`已将 ${ids.length} 个账号移入回收站`);
@@ -2244,7 +2254,10 @@ document.addEventListener("contextmenu", (e) => {
       applyAccountSelectionStyles();
       showContextMenu(e, buildDeletedAccountContextMenuItems({
         onRestore: async () => {
-          await invoke("restore_account", { id: accountRecordId(account) || accountKey(account) });
+          await invoke("restore_account", {
+            id: accountRecordId(account) || accountKey(account),
+            expectedRevision: state.businessRevision,
+          });
           await refreshState();
           toastSuccess("已恢复");
         },
@@ -2256,7 +2269,10 @@ document.addEventListener("contextmenu", (e) => {
             danger: true,
           });
           if (!confirmed) return;
-          await invoke("hard_delete_account", { id: accountRecordId(account) || accountKey(account) });
+          await invoke("hard_delete_account", {
+            id: accountRecordId(account) || accountKey(account),
+            expectedRevision: state.businessRevision,
+          });
           await refreshState();
           toastSuccess("已删除");
         },
@@ -2290,7 +2306,7 @@ document.addEventListener("contextmenu", (e) => {
       },
       onSoftDelete: async () => {
         const id = accountRecordId(account) || accountKey(account);
-        await invoke("soft_delete_account", { id });
+        await invoke("soft_delete_account", { id, expectedRevision: state.businessRevision });
         await refreshState();
         toastSuccess("已移入回收站");
       },
@@ -2370,9 +2386,9 @@ document.addEventListener("click", (e) => {
           return;
         }
         if (isRename) {
-          await invoke("rename_folder", { id: folderModalTargetId, name });
+          await invoke("rename_folder", { id: folderModalTargetId, name, expectedRevision: state.businessRevision });
         } else {
-          await invoke("create_folder", { name });
+          await invoke("create_folder", { name, expectedRevision: state.businessRevision });
         }
         if (els.folderModal) {
           els.folderModal.hidden = true;
@@ -3029,6 +3045,7 @@ els.folderSitesForm?.addEventListener("submit", async (e) => {
       folderId: folderSitesTargetId,
       siteInputs,
       autoAdd: Boolean(els.folderAutoAdd?.checked),
+      expectedRevision: state.businessRevision,
     });
     closeFolderSites();
     await refreshState();
@@ -3063,10 +3080,10 @@ els.btnDelete?.addEventListener("click", async () => {
   const restore = setButtonBusy(els.btnDelete, "正在删除…");
   try {
     if (filter.type === "recycle") {
-      await invoke("hard_delete_account", { id });
+      await invoke("hard_delete_account", { id, expectedRevision: state.businessRevision });
       toastSuccess("已永久删除");
     } else {
-      await invoke("soft_delete_account", { id });
+      await invoke("soft_delete_account", { id, expectedRevision: state.businessRevision });
       toastSuccess("已移入回收站");
     }
     closeEdit();
@@ -3083,7 +3100,7 @@ els.btnRestore?.addEventListener("click", async () => {
   if (!id) return;
   const restore = setButtonBusy(els.btnRestore, "正在恢复…");
   try {
-    await invoke("restore_account", { id });
+    await invoke("restore_account", { id, expectedRevision: state.businessRevision });
     closeEdit();
     await refreshState();
     toastSuccess("已恢复");
@@ -3098,7 +3115,7 @@ els.btnRestoreAll?.addEventListener("click", async () => {
   if (!(state.deletedAccounts || []).length) return;
   const restore = setButtonBusy(els.btnRestoreAll, "正在恢复…");
   try {
-    const count = await invoke("restore_all_deleted_accounts");
+    const count = await invoke("restore_all_deleted_accounts", { expectedRevision: state.businessRevision });
     await refreshState();
     toastSuccess(`已恢复 ${count} 个账号`);
   } catch (err) {
@@ -3117,7 +3134,7 @@ els.btnPurgeRecycle?.addEventListener("click", async () => {
   }
   const restore = setButtonBusy(els.btnPurgeRecycle, "正在清空…");
   try {
-    const removed = await invoke("hard_delete_all_deleted_accounts");
+    const removed = await invoke("hard_delete_all_deleted_accounts", { expectedRevision: state.businessRevision });
     await refreshState();
     toastSuccess(`已永久删除 ${removed} 个账号`);
   } catch (err) {
@@ -3130,7 +3147,7 @@ els.btnPurgeRecycle?.addEventListener("click", async () => {
 els.btnUndo?.addEventListener("click", async () => {
   const restore = setButtonBusy(els.btnUndo, "正在撤销…");
   try {
-    const message = await invoke("undo_last_operation");
+    const message = await invoke("undo_last_operation", { expectedRevision: state.businessRevision });
     await refreshState();
     toastSuccess(commandMessage(message, "已撤销最近一次操作"));
   } catch (err) {
@@ -3147,7 +3164,7 @@ els.btnUndo?.addEventListener("click", async () => {
 els.btnRedo?.addEventListener("click", async () => {
   const restore = setButtonBusy(els.btnRedo, "正在重做…");
   try {
-    const message = await invoke("redo_last_operation");
+    const message = await invoke("redo_last_operation", { expectedRevision: state.businessRevision });
     await refreshState();
     toastSuccess(commandMessage(message, "已重做最近一次操作"));
   } catch (err) {
@@ -3211,7 +3228,7 @@ els.fileBrowserCsv?.addEventListener("change", async () => {
   toastWarn("正在导入，请稍候…");
   try {
     const text = await readFileAsText(file);
-    const r = await invoke("import_browser_csv_text", { content: text });
+    const r = await invoke("import_browser_csv_text", { content: text, expectedRevision: state.businessRevision });
     await refreshState();
     toastSuccess(formatCsvImportSummary(r));
   } catch (err) {
@@ -3234,7 +3251,7 @@ els.fileGoogleAuthenticator?.addEventListener("change", async () => {
       entries.push(...googleMigrationEntries(data));
     }
     if (!entries.length) throw new Error("没有识别到有效的 Google Authenticator 导出二维码");
-    const result = await invoke("import_google_authenticator_totp", { entries });
+    const result = await invoke("import_google_authenticator_totp", { entries, expectedRevision: state.businessRevision });
     await refreshState();
     toastSuccess(formatGoogleAuthImportSummary(result));
   } catch (err) {
@@ -3288,7 +3305,7 @@ els.fileSyncBundle?.addEventListener("change", async () => {
       toastWarn("已取消导入");
       return;
     }
-    const raw2 = await invoke("import_sync_bundle_text", { content: text, apply: true });
+    const raw2 = await invoke("import_sync_bundle_text", { content: text, apply: true, expectedRevision: state.businessRevision });
     const result2 = typeof raw2 === "string" ? JSON.parse(raw2) : raw2;
     await refreshState();
     toastSuccess(result2.message || "同步包已合并写入");
@@ -3505,7 +3522,10 @@ const loadLocalSnapshots = async () => {
           if (!(await requestActionConfirmation(warning))) return;
           const restoreButton = setButtonBusy(button, "正在恢复…");
           try {
-            const msg = await invoke("restore_local_snapshot", { snapshotId: snapshot.id });
+            const msg = await invoke("restore_local_snapshot", {
+              snapshotId: snapshot.id,
+              expectedRevision: state.businessRevision,
+            });
             await refreshState();
             toastSuccess(commandMessage(msg, "本地安全快照已恢复"));
           } catch (err) {

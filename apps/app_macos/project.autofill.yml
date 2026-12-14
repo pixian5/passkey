@@ -21,8 +21,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.pass.desktop
-        MARKETING_VERSION: "2.2.8"
-        CURRENT_PROJECT_VERSION: "228"
+        MARKETING_VERSION: "2.2.9"
+        CURRENT_PROJECT_VERSION: "229"
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_ENTITLEMENTS: PassMac.entitlements
         INFOPLIST_KEY_CFBundleDisplayName: PassMac
@@ -39,8 +39,8 @@ targets:
     info:
       path: AutofillExtension/AutoFillExtension-Info.plist
       properties:
-        CFBundleShortVersionString: "2.2.8"
-        CFBundleVersion: "228"
+        CFBundleShortVersionString: "2.2.9"
+        CFBundleVersion: "229"
         NSExtension:
           NSExtensionAttributes:
             ASCredentialProviderExtensionCapabilities:
@@ -61,8 +61,8 @@ targets:
         PRODUCT_NAME: PassAutoFillExtension
         PRODUCT_MODULE_NAME: PassAutoFillExtension
         PRODUCT_BUNDLE_IDENTIFIER: com.pass.desktop.autofill
-        MARKETING_VERSION: "2.2.8"
-        CURRENT_PROJECT_VERSION: "228"
+        MARKETING_VERSION: "2.2.9"
+        CURRENT_PROJECT_VERSION: "229"
         CODE_SIGN_ENTITLEMENTS: AutofillExtension/AutoFillExtension.entitlements
         OTHER_LDFLAGS:
           - "$(inherited)"

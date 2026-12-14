@@ -14,6 +14,7 @@ mod vault_key;
 mod window_state;
 
 use chrono::{Local, Utc};
+use fs2::FileExt;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -306,10 +307,12 @@ fn get_operation_history(
 fn undo_last_operation(
     app: AppHandle,
     state: tauri::State<AppLockState>,
+    expected_revision: Option<i64>,
 ) -> Result<serde_json::Value, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
-    let mut conn = open_db(&app)?;
+    let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let current_device = load_device_name(&conn)?;
     let current = local_payload_from_conn(&conn, &current_device)?;
     let entry: HistoryEntry = operation_history::latest_distinct_undo(&dir, &current)?
@@ -322,7 +325,10 @@ fn undo_last_operation(
         current.clone(),
         entry.payload.clone(),
     )?;
-    save_payload_atomic(&mut conn, &entry.payload)?;
+    save_payload_atomic(&conn, &entry.payload)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     operation_history::move_undo_to_redo(&dir, &entry.id, current)?;
     mutation_journal::clear(&dir)?;
     Ok(serde_json::json!({ "message": format!("已撤销：{}", entry.title) }))
@@ -332,12 +338,14 @@ fn undo_last_operation(
 fn redo_last_operation(
     app: AppHandle,
     state: tauri::State<AppLockState>,
+    expected_revision: Option<i64>,
 ) -> Result<serde_json::Value, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
+    let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let entry: HistoryEntry =
         operation_history::latest_redo(&dir)?.ok_or_else(|| "没有可重做的本地操作".to_string())?;
-    let mut conn = open_db(&app)?;
     let current_device = load_device_name(&conn)?;
     let current = local_payload_from_conn(&conn, &current_device)?;
     local_snapshots::create(&dir, &current, "重做本地操作前自动备份")?;
@@ -348,7 +356,10 @@ fn redo_last_operation(
         current.clone(),
         entry.payload.clone(),
     )?;
-    save_payload_atomic(&mut conn, &entry.payload)?;
+    save_payload_atomic(&conn, &entry.payload)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     operation_history::move_redo_to_undo(&dir, &entry.id, current)?;
     mutation_journal::clear(&dir)?;
     Ok(serde_json::json!({ "message": format!("已重做：{}", entry.title) }))
@@ -641,11 +652,13 @@ fn soft_delete_account(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     id: String,
+    expected_revision: Option<i64>,
 ) -> Result<(), String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
 
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     if !accounts.iter().any(|item| account_matches_id(item, &id)) {
         return Err("未找到要删除的账号".into());
@@ -658,6 +671,9 @@ fn soft_delete_account(
         let _ = soft_delete_account_mutation(item, now, &device_name);
     }
     save_collections_atomic(&conn, Some(&accounts), None, None, None, None)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(())
 }
@@ -668,10 +684,12 @@ fn add_accounts_to_folders(
     state: tauri::State<AppLockState>,
     account_ids: Vec<String>,
     folder_ids: Vec<String>,
+    expected_revision: Option<i64>,
 ) -> Result<(), String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut folders = load_folders(&conn)?;
     let mut all_order = load_all_regular_order(&conn)?;
@@ -734,6 +752,9 @@ fn add_accounts_to_folders(
     }
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(())
 }
@@ -744,10 +765,12 @@ fn set_accounts_folders(
     state: tauri::State<AppLockState>,
     account_ids: Vec<String>,
     folder_ids: Vec<String>,
+    expected_revision: Option<i64>,
 ) -> Result<bool, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut folders = load_folders(&conn)?;
     let mut all_order = load_all_regular_order(&conn)?;
@@ -839,6 +862,9 @@ fn set_accounts_folders(
     }
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(true)
 }
@@ -849,10 +875,12 @@ fn set_accounts_pinned(
     state: tauri::State<AppLockState>,
     account_ids: Vec<String>,
     pinned: bool,
+    expected_revision: Option<i64>,
 ) -> Result<bool, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut selected = Vec::new();
     let mut seen = BTreeSet::new();
@@ -901,6 +929,9 @@ fn set_accounts_pinned(
         }
     }
     save_collections_atomic(&conn, Some(&accounts), None, None, None, None)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(true)
 }
@@ -910,10 +941,12 @@ fn soft_delete_accounts(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     account_ids: Vec<String>,
+    expected_revision: Option<i64>,
 ) -> Result<usize, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut selected = Vec::new();
     let mut seen = BTreeSet::new();
@@ -952,6 +985,9 @@ fn soft_delete_accounts(
     let mut all_order = load_all_regular_order(&conn)?;
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(count)
 }
@@ -961,11 +997,13 @@ fn restore_account(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     id: String,
+    expected_revision: Option<i64>,
 ) -> Result<bool, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
 
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut folders = load_folders(&conn)?;
     let mut all_order = load_all_regular_order(&conn)?;
@@ -1002,6 +1040,9 @@ fn restore_account(
     }
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(true)
 }
@@ -1011,11 +1052,13 @@ fn hard_delete_account(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     id: String,
+    expected_revision: Option<i64>,
 ) -> Result<bool, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
 
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut folders = load_folders(&conn)?;
     let mut all_order = load_all_regular_order(&conn)?;
@@ -1041,6 +1084,9 @@ fn hard_delete_account(
     debug_assert!(found);
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(true)
 }
@@ -1049,10 +1095,12 @@ fn hard_delete_account(
 fn restore_all_deleted_accounts(
     app: AppHandle,
     state: tauri::State<AppLockState>,
+    expected_revision: Option<i64>,
 ) -> Result<usize, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut folders = load_folders(&conn)?;
     let mut all_order = load_all_regular_order(&conn)?;
@@ -1096,6 +1144,9 @@ fn restore_all_deleted_accounts(
     all_order.updated_device_name = device_name.clone();
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(count)
 }
@@ -1104,10 +1155,12 @@ fn restore_all_deleted_accounts(
 fn hard_delete_all_deleted_accounts(
     app: AppHandle,
     state: tauri::State<AppLockState>,
+    expected_revision: Option<i64>,
 ) -> Result<usize, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut folders = load_folders(&conn)?;
     let mut all_order = load_all_regular_order(&conn)?;
@@ -1129,6 +1182,9 @@ fn hard_delete_all_deleted_accounts(
     }
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(count)
 }
@@ -1334,6 +1390,8 @@ async fn sync_preview(
     let local_for_webdav = local.clone();
     let use_webdav =
         prefs.webdav_enabled && (!settings.enabled || prefs.sync_primary_source.trim() == "webdav");
+    // 网络等待前释放目录命令锁，后台线程再独立读取最新状态。
+    drop(conn);
     let (report, merged) = if use_webdav {
         let webdav_settings = WebDavSettings {
             enabled: prefs.webdav_enabled,
@@ -1417,9 +1475,10 @@ async fn sync_now(
     let platform = current_platform().to_string();
     let worker_app = app.clone();
     let worker_dir = dir.clone();
+    // 网络等待前释放目录命令锁，后台线程再独立读取最新状态。
+    drop(conn);
     let result =
         tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
-            let mut conn = open_db(&worker_app)?;
             let local_for_apply = local.clone();
             let worker_dir_for_apply = worker_dir.clone();
             let mut snapshot_created = false;
@@ -1431,6 +1490,8 @@ async fn sync_now(
                 &platform,
                 Some(retry_context.clone()),
                 |payload| {
+                    // 仅本地提交和历史收尾持锁，远端网络等待不占用目录命令锁。
+                    let mut conn = open_db(&worker_app)?;
                     let expected = last_applied_local.as_ref().unwrap_or(&local_for_apply);
                     // Compare and write in one SQLite transaction.  A separate
                     // read followed by save_payload_atomic() still allowed a
@@ -1483,7 +1544,7 @@ async fn sync_now(
 fn load_settings_unlocked(
     app: &AppHandle,
     state: &AppLockState,
-) -> Result<(PathBuf, SyncSettings, Connection), String> {
+) -> Result<(PathBuf, SyncSettings, VaultConnection), String> {
     let dir = app_data_dir(app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(app)?;
@@ -1534,9 +1595,10 @@ async fn sync_now_mode(
     let platform = current_platform().to_string();
     let worker_app = app.clone();
     let worker_dir = dir.clone();
+    // 网络等待前释放目录命令锁，后台线程再独立读取最新状态。
+    drop(conn);
     let result =
         tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
-            let mut conn = open_db(&worker_app)?;
             let local_for_apply = local.clone();
             let worker_dir_for_apply = worker_dir.clone();
             let mut snapshot_created = false;
@@ -1549,6 +1611,8 @@ async fn sync_now_mode(
                 mode,
                 Some(retry_context.clone()),
                 |payload| {
+                    // 仅本地提交和历史收尾持锁，远端网络等待不占用目录命令锁。
+                    let mut conn = open_db(&worker_app)?;
                     let expected = last_applied_local.as_ref().unwrap_or(&local_for_apply);
                     if !snapshot_created {
                         local_snapshots::create(
@@ -1639,9 +1703,10 @@ async fn sync_webdav_now_mode(
     let encryption_key = settings.encryption_key.clone();
     let worker_app = app.clone();
     let worker_dir = dir.clone();
+    // 网络等待前释放目录命令锁，后台线程再独立读取最新状态。
+    drop(conn);
     let result =
         tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
-            let mut conn = open_db(&worker_app)?;
             let local_for_apply = local.clone();
             let worker_dir_for_apply = worker_dir.clone();
             let mut snapshot_created = false;
@@ -1655,6 +1720,8 @@ async fn sync_webdav_now_mode(
                 &encryption_key,
                 Some(retry_context.clone()),
                 |payload| {
+                    // 仅本地提交和历史收尾持锁，远端网络等待不占用目录命令锁。
+                    let mut conn = open_db(&worker_app)?;
                     let expected = last_applied_local.as_ref().unwrap_or(&local_for_apply);
                     if !snapshot_created {
                         local_snapshots::create(
@@ -1908,7 +1975,8 @@ fn import_sync_bundle(
     path: String,
     apply: bool,
 ) -> Result<serde_json::Value, String> {
-    let (dir, settings, mut conn) = load_settings_unlocked(&app, &state)?;
+    let (dir, settings, conn) = load_settings_unlocked(&app, &state)?;
+    let write = begin_editor_write(&conn, None)?;
     let prefs = load_ui_prefs(&dir);
     let content = fs::read(&path).map_err(|e| format!("读取同步包失败: {e}"))?;
     let device = load_device_name(&conn)?;
@@ -1922,7 +1990,8 @@ fn import_sync_bundle(
     if apply && result.safe {
         local_snapshots::create(&dir, &local, "导入同步包前自动备份")?;
         mutation_journal::begin(&dir, "导入并合并同步包", local.clone())?;
-        save_payload_atomic(&mut conn, &result.payload)?;
+        save_payload_atomic(&conn, &result.payload)?;
+        write.commit().map_err(|e| format!("提交导入失败：{e}"))?;
         commit_undo_point(&dir, "导入并合并同步包", local)?;
     }
     serde_json::to_value(result).map_err(|e| e.to_string())
@@ -1934,8 +2003,14 @@ fn import_sync_bundle_text(
     state: tauri::State<AppLockState>,
     content: String,
     apply: bool,
+    expected_revision: Option<i64>,
 ) -> Result<serde_json::Value, String> {
-    let (dir, settings, mut conn) = load_settings_unlocked(&app, &state)?;
+    let (dir, settings, conn) = load_settings_unlocked(&app, &state)?;
+    let write = if apply {
+        Some(begin_editor_write(&conn, expected_revision)?)
+    } else {
+        None
+    };
     let prefs = load_ui_prefs(&dir);
     let device = load_device_name(&conn)?;
     let local = local_payload_from_conn(&conn, &device)?;
@@ -1948,7 +2023,11 @@ fn import_sync_bundle_text(
     if apply && result.safe {
         local_snapshots::create(&dir, &local, "导入同步包前自动备份")?;
         mutation_journal::begin(&dir, "导入并合并同步包", local.clone())?;
-        save_payload_atomic(&mut conn, &result.payload)?;
+        save_payload_atomic(&conn, &result.payload)?;
+        write
+            .unwrap()
+            .commit()
+            .map_err(|e| format!("提交同步包失败：{e}"))?;
         commit_undo_point(&dir, "导入并合并同步包", local)?;
     }
     serde_json::to_value(result).map_err(|e| e.to_string())
@@ -1989,6 +2068,7 @@ fn import_browser_csv(
     path: String,
 ) -> Result<ImportResult, String> {
     let (dir, _settings, conn) = load_settings_unlocked(&app, &state)?;
+    let write = begin_editor_write(&conn, None)?;
     let text = fs::read_to_string(&path).map_err(|e| format!("读取 CSV 失败: {e}"))?;
     let imported = browser_entries_from_csv(&text)?;
     let device = load_device_name(&conn)?;
@@ -2008,6 +2088,7 @@ fn import_browser_csv(
         None,
         None,
     )?;
+    write.commit().map_err(|e| format!("提交导入失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(ImportResult {
         format: "browser".into(),
@@ -2027,8 +2108,10 @@ fn import_browser_csv_text(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     content: String,
+    expected_revision: Option<i64>,
 ) -> Result<ImportResult, String> {
     let (dir, _settings, conn) = load_settings_unlocked(&app, &state)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let imported = browser_entries_from_csv(&content)?;
     let device = load_device_name(&conn)?;
     let existing = load_accounts(&conn)?;
@@ -2047,6 +2130,9 @@ fn import_browser_csv_text(
         None,
         None,
     )?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(ImportResult {
         format: "browser".into(),
@@ -2066,10 +2152,12 @@ fn import_google_authenticator_totp(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     entries: Vec<TotpImportInput>,
+    expected_revision: Option<i64>,
 ) -> Result<TotpImportResult, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let mut folders = load_folders(&conn)?;
     let values: Vec<_> = entries
@@ -2155,6 +2243,9 @@ fn import_google_authenticator_totp(
         None,
         None,
     )?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(TotpImportResult {
         created,
@@ -2233,14 +2324,17 @@ fn restore_server_version(
     state: tauri::State<AppLockState>,
     version_id: String,
 ) -> Result<serde_json::Value, String> {
-    let (dir, settings, mut conn) = load_settings_unlocked(&app, &state)?;
+    let (dir, settings, conn) = load_settings_unlocked(&app, &state)?;
     let device = load_device_name(&conn)?;
-    let local = local_payload_from_conn(&conn, &device)?;
+    let alias_now_ms = now_ms();
+    let local = local_payload_from_conn_at(&conn, &device, alias_now_ms)?;
+    drop(conn);
     let (payload, _) = restore_sync_version(&settings, &version_id)?;
+    let mut conn = open_db(&app)?;
     let undo_title = format!("恢复服务器快照：{}", version_id);
     local_snapshots::create(&dir, &local, "恢复服务器快照前自动备份")?;
     mutation_journal::begin(&dir, &undo_title, local.clone())?;
-    save_payload_atomic(&mut conn, &payload)?;
+    save_payload_if_unchanged(&mut conn, &device, &local, &payload, alias_now_ms)?;
     commit_undo_point(&dir, &undo_title, local)?;
     Ok(serde_json::json!({
         "message": format!(
@@ -2305,15 +2399,20 @@ fn restore_local_snapshot(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     snapshot_id: String,
+    expected_revision: Option<i64>,
 ) -> Result<serde_json::Value, String> {
-    let (dir, _settings, mut conn) = load_settings_unlocked(&app, &state)?;
+    let (dir, _settings, conn) = load_settings_unlocked(&app, &state)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let device = load_device_name(&conn)?;
     let current = local_payload_from_conn(&conn, &device)?;
     let payload = local_snapshots::get(&dir, &snapshot_id)?;
     let undo_title = format!("恢复本地安全快照：{}", snapshot_id);
     local_snapshots::create(&dir, &current, "恢复本地安全快照前自动备份")?;
     mutation_journal::begin(&dir, &undo_title, current.clone())?;
-    save_payload_atomic(&mut conn, &payload)?;
+    save_payload_atomic(&conn, &payload)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, &undo_title, current)?;
     Ok(serde_json::json!({
         "message": format!(
@@ -2728,9 +2827,42 @@ fn current_platform() -> &'static str {
     }
 }
 
-fn open_db(app: &AppHandle) -> Result<Connection, String> {
+struct VaultConnection {
+    conn: Connection,
+    /// 同一目录的命令持锁直到历史与恢复日志处理完成，读操作也不能提前清理日志。
+    _command_guard: fs::File,
+}
+
+impl std::ops::Deref for VaultConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for VaultConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+fn acquire_command_guard(dir: &std::path::Path) -> Result<fs::File, String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("pass-desktop-command.lock"))
+        .map_err(|e| format!("打开保险库命令锁失败：{e}"))?;
+    file.lock_exclusive()
+        .map_err(|e| format!("等待保险库命令锁失败：{e}"))?;
+    Ok(file)
+}
+
+fn open_db(app: &AppHandle) -> Result<VaultConnection, String> {
     let dir = app_data_dir(app)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let command_guard = acquire_command_guard(&dir)?;
     let db_path = dir.join("pass-tauri.db");
     let conn = Connection::open(db_path).map_err(|e| format!("打开数据库失败: {e}"))?;
     conn.execute_batch(
@@ -2744,7 +2876,10 @@ fn open_db(app: &AppHandle) -> Result<Connection, String> {
     )
     .map_err(|e| format!("初始化数据库失败: {e}"))?;
     recover_pending_mutation(&conn, &dir)?;
-    Ok(conn)
+    Ok(VaultConnection {
+        conn,
+        _command_guard: command_guard,
+    })
 }
 
 fn recover_pending_mutation(conn: &Connection, data_dir: &std::path::Path) -> Result<(), String> {
@@ -3133,33 +3268,24 @@ fn save_passkeys(conn: &Connection, passkeys: &[Passkey]) -> Result<(), String> 
 
 /// Replaces all sync collections as one SQLite transaction so a failed write
 /// never leaves accounts, folders, and passkeys from different payloads.
-fn save_payload_atomic(conn: &mut Connection, payload: &SyncPayload) -> Result<(), String> {
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("开始数据写入事务失败: {e}"))?;
-    save_accounts(&tx, &payload.accounts)?;
-    save_folders(&tx, &payload.folders)?;
-    save_passkeys(&tx, &payload.passkeys)?;
-    save_all_regular_order(
-        &tx,
-        &AllRegularOrder {
+fn save_payload_atomic(conn: &Connection, payload: &SyncPayload) -> Result<(), String> {
+    // 已持有编辑事务时共用该事务，所有集合及版本号只在外层一次提交。
+    save_collections_atomic(
+        conn,
+        Some(&payload.accounts),
+        Some(&payload.folders),
+        Some(&AllRegularOrder {
             account_ids: payload.all_regular_account_ids.clone(),
             updated_at_ms: payload.all_regular_order_updated_at_ms,
             updated_device_name: payload.all_regular_order_updated_device_name.clone(),
-        },
-    )?;
-    save_folder_order(
-        &tx,
-        &FolderOrder {
+        }),
+        Some(&FolderOrder {
             folder_ids: payload.folder_order_ids.clone(),
             updated_at_ms: payload.folder_order_updated_at_ms,
             updated_device_name: payload.folder_order_updated_device_name.clone(),
-        },
-    )?;
-    let revision = read_business_revision(&tx)?;
-    write_business_revision(&tx, revision + 1)?;
-    tx.commit()
-        .map_err(|e| format!("提交数据写入事务失败: {e}"))
+        }),
+        Some(&payload.passkeys),
+    )
 }
 
 /// Compare the current vault payload and replace all sync collections in the
@@ -3233,6 +3359,18 @@ fn check_editor_revision(conn: &Connection, expected: Option<i64>) -> Result<(),
         }
     }
     Ok(())
+}
+
+fn begin_editor_write(
+    conn: &Connection,
+    expected: Option<i64>,
+) -> Result<rusqlite::Transaction<'_>, String> {
+    // 先取得数据库写锁，再校验页面版本；锁保持到业务提交，堵住检查与写入间隙。
+    let write =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("开始业务写入事务失败：{e}"))?;
+    check_editor_revision(conn, expected)?;
+    Ok(write)
 }
 
 fn read_business_revision(conn: &Connection) -> Result<i64, String> {
@@ -3575,10 +3713,12 @@ fn reorder_folders(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     ordered_ids: Vec<String>,
+    expected_revision: Option<i64>,
 ) -> Result<(), String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let folders = load_folders(&conn)?;
     let known: BTreeSet<String> = folders
         .iter()
@@ -3614,7 +3754,11 @@ fn reorder_folders(
     folder_order.folder_ids = order;
     folder_order.updated_at_ms = now_ms();
     folder_order.updated_device_name = load_device_name(&conn)?;
-    save_collections_atomic(&conn, None, None, None, Some(&folder_order), None)
+    save_collections_atomic(&conn, None, None, None, Some(&folder_order), None)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
+    Ok(())
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -3622,10 +3766,12 @@ fn toggle_account_pin(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     id: String,
+    expected_revision: Option<i64>,
 ) -> Result<PasswordAccount, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let device_name = load_device_name(&conn)?;
     let now = now_ms();
@@ -3658,6 +3804,9 @@ fn toggle_account_pin(
         }
     }
     save_collections_atomic(&conn, Some(&accounts), None, None, None, None)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     accounts
         .into_iter()
@@ -3672,10 +3821,12 @@ fn reorder_accounts(
     ordered_ids: Vec<String>,
     pinned: bool,
     scope_id: String,
+    expected_revision: Option<i64>,
 ) -> Result<(), String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     let device_name = load_device_name(&conn)?;
 
@@ -3716,6 +3867,9 @@ fn reorder_accounts(
         }
         normalize_order_state(&accounts, &mut folders, &mut all_order);
         save_collections_atomic(&conn, None, Some(&folders), Some(&all_order), None, None)?;
+        write
+            .commit()
+            .map_err(|e| format!("提交业务修改失败：{e}"))?;
         return Ok(());
     }
 
@@ -3832,6 +3986,9 @@ fn reorder_accounts(
     if changed {
         save_collections_atomic(&conn, Some(&accounts), None, None, None, None)?;
     }
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     Ok(())
 }
 
@@ -3840,10 +3997,12 @@ fn create_folder(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     name: String,
+    expected_revision: Option<i64>,
 ) -> Result<Folder, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut folders = load_folders(&conn)?;
     let (folders_changed, _) = ensure_fixed_new_account_folder(&mut folders);
     if folders_changed {
@@ -3879,6 +4038,9 @@ fn create_folder(
     folder_order.updated_at_ms = now;
     folder_order.updated_device_name = load_device_name(&conn)?;
     save_collections_atomic(&conn, None, Some(&folders), None, Some(&folder_order), None)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, "新建文件夹前自动备份", pre_payload)?;
     Ok(folder)
 }
@@ -3889,10 +4051,12 @@ fn rename_folder(
     state: tauri::State<AppLockState>,
     id: String,
     name: String,
+    expected_revision: Option<i64>,
 ) -> Result<Folder, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut folders = load_folders(&conn)?;
     let normalized_id = id.trim().to_ascii_lowercase();
     let trimmed = name.trim();
@@ -3918,6 +4082,9 @@ fn rename_folder(
     target.updated_at_ms = now_ms();
     let renamed = target.clone();
     save_collections_atomic(&conn, None, Some(&folders), None, None, None)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(renamed)
 }
@@ -3927,10 +4094,12 @@ fn delete_folder(
     app: AppHandle,
     state: tauri::State<AppLockState>,
     id: String,
+    expected_revision: Option<i64>,
 ) -> Result<bool, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut folders = load_folders(&conn)?;
     let mut accounts = load_accounts(&conn)?;
     let (folders_changed, legacy_folder_ids) = ensure_fixed_new_account_folder(&mut folders);
@@ -4000,6 +4169,9 @@ fn delete_folder(
         Some(&folder_order),
         None,
     )?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(true)
 }
@@ -4039,10 +4211,12 @@ fn set_account_folders(
     state: tauri::State<AppLockState>,
     id: String,
     folder_ids: Vec<String>,
+    expected_revision: Option<i64>,
 ) -> Result<bool, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut accounts = load_accounts(&conn)?;
     if !accounts
         .iter()
@@ -4096,6 +4270,9 @@ fn set_account_folders(
     }
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(true)
 }
@@ -4107,10 +4284,12 @@ fn configure_folder_site_rules(
     folder_id: String,
     site_inputs: Vec<String>,
     auto_add: bool,
+    expected_revision: Option<i64>,
 ) -> Result<FolderRuleResult, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let mut folders = load_folders(&conn)?;
     let normalized_id = folder_id.trim().to_ascii_lowercase();
     let existing = folders
@@ -4159,6 +4338,9 @@ fn configure_folder_site_rules(
     }
     normalize_order_state(&accounts, &mut folders, &mut all_order);
     save_account_folder_order_atomic(&conn, &accounts, &folders, &all_order)?;
+    write
+        .commit()
+        .map_err(|e| format!("提交业务修改失败：{e}"))?;
     commit_undo_point(&dir, undo_title, pre_payload)?;
     Ok(FolderRuleResult {
         folder: folder_snapshot,
@@ -4200,10 +4382,12 @@ fn deduplicate_folder(
     folder_id: String,
     mode: String,
     account_id: Option<String>,
+    expected_revision: Option<i64>,
 ) -> Result<DeduplicateResult, String> {
     let dir = app_data_dir(&app)?;
     state.require_unlocked(&dir)?;
     let conn = open_db(&app)?;
+    let write = begin_editor_write(&conn, expected_revision)?;
     let folders = load_folders(&conn)?;
     let normalized_id = folder_id.trim().to_ascii_lowercase();
     if !folders.iter().any(|folder| {
@@ -4302,6 +4486,9 @@ fn deduplicate_folder(
             None,
             None,
         )?;
+        write
+            .commit()
+            .map_err(|e| format!("提交业务修改失败：{e}"))?;
         commit_undo_point(&dir, undo_title, pre_payload)?;
     }
     Ok(DeduplicateResult {
@@ -4725,14 +4912,14 @@ mod tests {
     fn database_open_recovery_finishes_missing_undo_entry() {
         let dir = std::env::temp_dir().join(format!("pass-journal-recover-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let mut conn = journal_test_connection(&dir);
+        let conn = journal_test_connection(&dir);
         let before = SyncPayload::default();
         let after = SyncPayload {
             all_regular_order_updated_at_ms: 42,
             ..Default::default()
         };
         mutation_journal::begin(&dir, "测试普通修改", before.clone()).unwrap();
-        save_payload_atomic(&mut conn, &after).unwrap();
+        save_payload_atomic(&conn, &after).unwrap();
 
         recover_pending_mutation(&conn, &dir).unwrap();
 
@@ -4747,13 +4934,13 @@ mod tests {
     fn database_open_recovery_finishes_undo_stack_move() {
         let dir = std::env::temp_dir().join(format!("pass-journal-undo-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let mut conn = journal_test_connection(&dir);
+        let conn = journal_test_connection(&dir);
         let undo_target = SyncPayload::default();
         let current = SyncPayload {
             all_regular_order_updated_at_ms: 99,
             ..Default::default()
         };
-        save_payload_atomic(&mut conn, &current).unwrap();
+        save_payload_atomic(&conn, &current).unwrap();
         operation_history::push_with_id(&dir, "undo-entry".into(), "测试撤销", undo_target.clone())
             .unwrap();
         mutation_journal::begin_undo(
@@ -4764,7 +4951,7 @@ mod tests {
             undo_target.clone(),
         )
         .unwrap();
-        save_payload_atomic(&mut conn, &undo_target).unwrap();
+        save_payload_atomic(&conn, &undo_target).unwrap();
 
         recover_pending_mutation(&conn, &dir).unwrap();
 
@@ -4782,7 +4969,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut conn = journal_test_connection(&dir);
         let payload = SyncPayload::default();
-        save_payload_atomic(&mut conn, &payload).unwrap();
+        save_payload_atomic(&conn, &payload).unwrap();
         assert_eq!(read_business_revision(&conn).unwrap(), 1);
 
         let expected = local_payload_from_conn_at(&conn, "test", 42).unwrap();
@@ -4856,6 +5043,97 @@ mod tests {
         assert_eq!(load_accounts(&conn).unwrap()[0].username, "new");
         assert_eq!(read_business_revision(&conn).unwrap(), 1);
         drop(conn);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_connections_cannot_commit_the_same_editor_revision() {
+        let dir = std::env::temp_dir().join(format!("pass-two-editors-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let conn = journal_test_connection(&dir);
+        drop(conn);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                let dir = dir.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || -> Result<(), String> {
+                    let conn =
+                        Connection::open(dir.join("pass-tauri.db")).map_err(|e| e.to_string())?;
+                    conn.busy_timeout(std::time::Duration::from_secs(5))
+                        .map_err(|e| e.to_string())?;
+                    barrier.wait();
+                    let write = begin_editor_write(&conn, Some(0))?;
+                    let accounts = vec![test_account(name, "race.invalid", name, 100)];
+                    // 保持第一条事务一段时间，确保另一个真实连接在写锁边界竞争。
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    save_collections_atomic(&conn, Some(&accounts), None, None, None, None)?;
+                    write.commit().map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .filter_map(|result| result.as_ref().err())
+                .all(|error| error.contains("LOCAL_CHANGED")),
+            "{results:?}"
+        );
+        let conn = Connection::open(dir.join("pass-tauri.db")).unwrap();
+        assert_eq!(read_business_revision(&conn).unwrap(), 1);
+        assert_eq!(load_accounts(&conn).unwrap().len(), 1);
+        drop(conn);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_guard_blocks_read_recovery_until_writer_finishes_history() {
+        let dir = std::env::temp_dir().join(format!("pass-command-journal-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let writer_guard = acquire_command_guard(&dir).unwrap();
+        let conn = journal_test_connection(&dir);
+        let before = SyncPayload::default();
+        let after = SyncPayload {
+            all_regular_order_updated_at_ms: 333,
+            ..Default::default()
+        };
+        mutation_journal::begin(&dir, "并发历史恢复", before.clone()).unwrap();
+        let (attempted_tx, attempted_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let reader_dir = dir.clone();
+        let reader = std::thread::spawn(move || {
+            attempted_tx.send(()).unwrap();
+            let _guard = acquire_command_guard(&reader_dir).unwrap();
+            let conn = Connection::open(reader_dir.join("pass-tauri.db")).unwrap();
+            recover_pending_mutation(&conn, &reader_dir).unwrap();
+            finished_tx.send(()).unwrap();
+        });
+        attempted_rx.recv().unwrap();
+        assert!(finished_rx
+            .recv_timeout(std::time::Duration::from_millis(60))
+            .is_err());
+        save_payload_atomic(&conn, &after).unwrap();
+        commit_undo_point(&dir, "并发历史恢复", before.clone()).unwrap();
+        drop(conn);
+        drop(writer_guard);
+        finished_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        reader.join().unwrap();
+        let history = operation_history::undo_entries(&dir).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].payload, before);
+        assert!(mutation_journal::load(&dir).unwrap().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 }

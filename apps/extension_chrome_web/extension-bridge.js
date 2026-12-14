@@ -338,7 +338,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
     mutationChain = run.catch(() => {});
     return run;
   };
-  const mutate = (title, callback, expectedRevision = null) => {
+  const mutateStore = (title, callback, expectedRevision = null) => {
     const run = serialized(async () => {
       const store = await loadStore();
       if (expectedRevision != null && expectedRevision !== store.revision) {
@@ -353,7 +353,8 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       store.data.accounts = aliasResult.accounts;
       const after = clone(store.data);
       if (JSON.stringify(before) !== JSON.stringify(after)) {
-        const entry = { id: id("operation"), title: text(title) || "本地操作", createdAtMs: now(), before, after };
+        // 每条撤销只保存变更前的单份快照（而非 before+after 双份全库），将撤销栈存储占用减半。
+        const entry = { id: id("operation"), title: text(title) || "本地操作", createdAtMs: now(), payload: before };
         const undoLength = store.undo.length;
         const snapshotLength = store.snapshots.length;
         const previousRedo = store.redo;
@@ -671,6 +672,8 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
   const invokeCommand = async (command, args = {}) => {
     await initializeMergeEngine();
     storePromise = null;
+    const mutate = (title, callback, expectedRevision = args.expectedRevision) =>
+      mutateStore(title, callback, expectedRevision);
     const lock = await refreshLock();
     if (lock.enabled && lock.locked && !lockExemptCommands.has(command)) {
       throw new Error("应用已锁定，请先解锁");
@@ -724,9 +727,37 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       case "lock_change_password": return manageLock("change", { password: args.oldPassword, nextPassword: args.newPassword, confirm: args.confirm });
       case "get_undo_status": { const entry = store.undo.at(-1); return entry ? { title: entry.title, createdAtMs: entry.createdAtMs } : null; }
       case "get_redo_status": { const entry = store.redo.at(-1); return entry ? { title: entry.title, createdAtMs: entry.createdAtMs } : null; }
-      case "get_operation_history": return [...store.undo.map((entry) => ({ ...entry, stack: "undo" })), ...store.redo.map((entry) => ({ ...entry, stack: "redo" }))].sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, MAX_HISTORY);
-      case "undo_last_operation": return serialized(async () => { const current = await loadStore(); const entry = current.undo.pop(); if (!entry) throw new Error("没有可撤销的本地操作"); current.data = normalizeData(clone(entry.before)); current.redo.push(entry); await persist(current); return { message: `已撤销：${entry.title}` }; });
-      case "redo_last_operation": return serialized(async () => { const current = await loadStore(); const entry = current.redo.pop(); if (!entry) throw new Error("没有可重做的本地操作"); current.data = normalizeData(clone(entry.after)); current.undo.push(entry); await persist(current); return { message: `已重做：${entry.title}` }; });
+      case "get_operation_history": return [
+        ...store.undo.map((entry) => ({ id: entry.id, title: entry.title, createdAtMs: entry.createdAtMs, stack: "undo" })),
+        ...store.redo.map((entry) => ({ id: entry.id, title: entry.title, createdAtMs: entry.createdAtMs, stack: "redo" })),
+      ].sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, MAX_HISTORY);
+      case "undo_last_operation": return serialized(async () => {
+        const current = await loadStore();
+        if (args.expectedRevision != null && args.expectedRevision !== current.revision) {
+          throw new Error("LOCAL_CHANGED: 记录已被其他页面修改，请刷新后重试");
+        }
+        const entry = current.undo.pop();
+        if (!entry) throw new Error("没有可撤销的本地操作");
+        const previousData = clone(current.data);
+        current.data = normalizeData(clone(entry.payload ?? entry.before));
+        current.redo.push({ id: entry.id, title: entry.title, createdAtMs: now(), payload: previousData });
+        await persist(current);
+        return { message: `已撤销：${entry.title}` };
+      });
+      case "redo_last_operation": return serialized(async () => {
+        const current = await loadStore();
+        if (args.expectedRevision != null && args.expectedRevision !== current.revision) {
+          throw new Error("LOCAL_CHANGED: 记录已被其他页面修改，请刷新后重试");
+        }
+        const entry = current.redo.pop();
+        if (!entry) throw new Error("没有可重做的本地操作");
+        const previousData = clone(current.data);
+        current.data = normalizeData(clone(entry.payload ?? entry.after));
+        current.undo.push({ id: entry.id, title: entry.title, createdAtMs: now(), payload: previousData });
+        current.undo = current.undo.slice(-MAX_HISTORY);
+        await persist(current);
+        return { message: `已重做：${entry.title}` };
+      });
       case "create_account": {
         const input = args.input || {};
         return mutate("新建账号", (data) => { const requestedFolderIds = input.folderIds || []; const account = normalizeAccount({ ...input, folderIds: [], recordId: id("account"), createdAtMs: now(), updatedAtMs: now(), isDeleted: false }); data.accounts.push(account); data.allRegularAccountIds = addToTop(data.allRegularAccountIds, account.recordId); touchAllRegularOrder(data); setMembership(data, account, requestedFolderIds); return clone(account); }, args.expectedRevision);
@@ -763,7 +794,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       case "reorder_accounts": return mutate("调整账号顺序", (data) => { const requested = unique(args.orderedIds || []); const scope = text(args.scopeId); if (scope.toLowerCase().startsWith("folder:")) { const folder = findFolder(data, scope.slice(7)); if (!folder) throw new Error("文件夹不存在"); const active = activeAccounts(data).filter((account) => account.folderIds.some((folderId) => sameId(folderId, folder.id))).map((account) => account.recordId); const ids = [...requested.filter((id) => active.some((item) => sameId(item, id))), ...active.filter((id) => !requested.some((item) => sameId(item, id)))]; folder.regularAccountIds = ids; touchFolderRegularOrder(data, folder); return ids; } if (args.pinned) { const activePinned = activeAccounts(data).filter((account) => account.isPinned); const ranks = new Map(requested.map((item, index) => [item.toLowerCase(), index])); for (const account of activePinned) if (ranks.has(account.recordId.toLowerCase())) account.pinnedSortOrder = ranks.get(account.recordId.toLowerCase()); return requested; } const active = activeAccounts(data).map((account) => account.recordId); const ids = [...requested.filter((id) => active.some((item) => sameId(item, id))), ...active.filter((id) => !requested.some((item) => sameId(item, id)))]; data.allRegularAccountIds = ids; touchAllRegularOrder(data); return ids; });
       case "toggle_account_pin": return mutate("切换账号置顶", (data) => { const account = findAccount(data, args.id); if (!account) throw new Error("账号不存在"); const updatedAtMs = now(); const deviceName = data.deviceName || "Chrome"; const nextPinned = !account.isPinned; const nextOrder = nextPinned ? Math.max(-1, ...activeAccounts(data).filter((item) => item !== account && item.isPinned).map((item) => Number(item.pinnedSortOrder) || 0)) + 1 : null; setAccountPinned(account, nextPinned, nextOrder, updatedAtMs, deviceName); return clone(account); });
       case "set_accounts_pinned": return mutate(args.pinned ? "批量置顶账号" : "批量取消置顶", (data) => { const selected = unique(args.accountIds || []).map((accountId) => findAccount(data, accountId)); if (selected.some((account) => !account)) throw new Error("包含不存在的账号"); if (!selected.length) throw new Error("没有可置顶的账号"); const updatedAtMs = now(); const deviceName = data.deviceName || "Chrome"; let nextOrder = Math.max(-1, ...activeAccounts(data).filter((account) => account.isPinned).map((account) => Number(account.pinnedSortOrder) || 0)) + 1; for (const account of selected) { const wasPinned = account.isPinned; setAccountPinned(account, Boolean(args.pinned), wasPinned ? account.pinnedSortOrder : nextOrder, updatedAtMs, deviceName); if (args.pinned && !wasPinned) nextOrder += 1; } return true; });
-      case "soft_delete_account": return invokeCommand("soft_delete_accounts", { accountIds: [args.id] });
+      case "soft_delete_account": return invokeCommand("soft_delete_accounts", { accountIds: [args.id], expectedRevision: args.expectedRevision });
       case "soft_delete_accounts": return mutate("移入回收站", (data) => { let count = 0; const updatedAtMs = now(); for (const accountId of unique(args.accountIds || [])) { const account = findAccount(data, accountId); if (!account) throw new Error("包含不存在的账号"); if (softDeleteAccountState(data, account, updatedAtMs)) count += 1; } return count; });
       case "restore_account": return mutate("恢复账号", (data) => { const account = findAccount(data, args.id); if (!account) throw new Error("账号不存在"); const updatedAtMs = now(); const deviceName = data.deviceName || "Chrome"; if (!restoreAccountFields(account, updatedAtMs, deviceName)) throw new Error("账号未在回收站"); account.folderIds = unique(account.deletedFromFolderIds || account.folderIds).filter((folderId) => visibleFolders(data).some((folder) => sameId(folder.id, folderId))); data.allRegularAccountIds = addToTop(data.allRegularAccountIds, account.recordId); touchAllRegularOrder(data); for (const folder of visibleFolders(data)) if (account.folderIds.some((folderId) => sameId(folder.id, folderId))) { folder.regularAccountIds = addToTop(folder.regularAccountIds, account.recordId); touchFolderRegularOrder(data, folder); markFolderRelation(account, folder.id, false, updatedAtMs, deviceName); } return true; });
       case "restore_all_deleted_accounts": return mutate("恢复全部回收站账号", (data) => { const restored = data.accounts.filter((account) => account.isDeleted && !account.isPermanentlyDeleted); const updatedAtMs = now(); const deviceName = data.deviceName || "Chrome"; for (const account of restored) { if (!restoreAccountFields(account, updatedAtMs, deviceName)) continue; account.folderIds = unique(account.deletedFromFolderIds?.length ? account.deletedFromFolderIds : account.folderIds).filter((folderId) => visibleFolders(data).some((folder) => sameId(folder.id, folderId))); for (const folderId of account.folderIds) markFolderRelation(account, folderId, false, updatedAtMs, deviceName); } if (restored.length) { const restoredIds = restored.map((account) => account.recordId); data.allRegularAccountIds = [...restoredIds, ...data.allRegularAccountIds.filter((item) => !restoredIds.some((id2) => sameId(id2, item)))]; touchAllRegularOrder(data); for (const folder of visibleFolders(data)) { const folderIds = restored.filter((account) => account.folderIds.some((folderId) => sameId(folderId, folder.id))).map((account) => account.recordId); if (folderIds.length) { folder.regularAccountIds = [...folderIds, ...folder.regularAccountIds.filter((item) => !folderIds.some((id2) => sameId(id2, item)))]; touchFolderRegularOrder(data, folder); } } } return restored.length; });
@@ -851,8 +882,8 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
       case "export_csv_to_path": return exportCsv("pass.csv");
       case "export_csv": return exportCsv("pass.csv");
       case "export_browser_csv_cmd": return exportCsv(`pass-${text(args.format) || "browser"}.csv`);
-      case "import_browser_csv_text": return importCsv(text(args.content));
-      case "import_google_authenticator_totp": return importTotpEntries(args.entries || []);
+      case "import_browser_csv_text": return importCsv(text(args.content), args.expectedRevision);
+      case "import_google_authenticator_totp": return importTotpEntries(args.entries || [], args.expectedRevision);
       case "export_sync_bundle": { const payload = payloadFromData(store.data); const settings = await getSync(); const bundle = await encryptDocument({ schema: "pass.sync.bundle.v2", exportedAtMs: now(), source: { app: "pass-extension-chrome-web", formatVersion: 2 }, payload }, settings.encryptionKey); downloadJson(bundle, "pass-sync-bundle.json"); return { message: `同步包已导出：账号 ${payload.accounts.filter((a) => !a.isPermanentlyDeleted).length}，文件夹 ${payload.folders.filter((f) => !f.isPermanentlyDeleted).length}` }; }
       case "import_sync_bundle_text": { const settings = await getSync(); const documentValue = await decryptDocument(JSON.parse(text(args.content)), settings.encryptionKey, settings.previousEncryptionKey); const remote = normalizePayload(documentValue); const local = payloadFromData(store.data); const merged = mergePayload(local, remote); const safety = evaluateSyncSafety({ local, remote, merged, mode: "merge" }, syncMergeHelpers); const result = { safe: safety.safe, reasons: safety.reasons, localPayload: local, payload: merged, report: { safe: safety.safe, reasons: safety.reasons, message: safety.safe ? `同步包预览：本地 ${local.accounts.filter((a) => !a.isPermanentlyDeleted).length} → 合并 ${merged.accounts.filter((a) => !a.isPermanentlyDeleted).length}` : `同步包导入停止：安全检查未通过（${safety.reasons.join("、")}）` } }; if (args.apply && safety.safe) { await mutate("导入并合并同步包", (data) => { Object.assign(data, merged); return true; }); result.message = "同步包已合并写入"; } return result; }
       case "merge_sync_payloads": { const local = normalizePayload(JSON.parse(text(args.localJson))); const remote = normalizePayload(JSON.parse(text(args.remoteJson))); const payload = mergePayload(local, remote); const safety = evaluateSyncSafety({ local, remote, merged: payload, mode: "merge" }, syncMergeHelpers); return { ...safety, safe: safety.safe, reasons: safety.reasons, payload }; }
@@ -988,11 +1019,11 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     return { message: `已导出 ${accounts.length} 条账号`, path: filename };
   }
-  async function importCsv(csv) {
+  async function importCsv(csv, expectedRevision = null) {
     const drafts = browserCsvToAccountDrafts(csv);
     if (!drafts.length) return { imported: 0, message: "CSV 为空或未识别到账号" };
     let imported = 0;
-    await mutate("导入浏览器密码", (data) => {
+    await mutateStore("导入浏览器密码", (data) => {
       const importedIds = [];
       for (const draft of drafts) {
         const sites = unique(draft.sites || []);
@@ -1008,6 +1039,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
           updatedAtMs: now(),
         });
         data.accounts.push(account);
+        setMembership(data, account, [FIXED_NEW_ACCOUNT_FOLDER_ID]);
         importedIds.push(account.recordId);
         imported += 1;
       }
@@ -1015,12 +1047,36 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
         data.allRegularAccountIds = [...importedIds, ...data.allRegularAccountIds];
         touchAllRegularOrder(data);
       }
-    });
+    }, expectedRevision);
     return { imported, message: `已导入 ${imported} 条账号` };
   }
-  async function importTotpEntries(entries) {
+  async function importTotpEntries(entries, expectedRevision = null) {
     let created = 0, updated = 0, skipped = 0;
-    await mutate("导入验证器账号", (data) => { const createdIds = []; for (const entry of entries) { const site = text(entry.site), username = String(entry.username || ""); if (!site || !text(entry.secret)) { skipped += 1; continue; } const existing = data.accounts.find((a) => a.username === username && a.sites.some((s) => s.toLowerCase() === site.toLowerCase())); if (existing) { existing.totpSecret = text(entry.secret); existing.updatedAtMs = now(); updated += 1; } else { const account = normalizeAccount({ recordId: id("account"), sites: [site], username, totpSecret: text(entry.secret), createdAtMs: now(), updatedAtMs: now() }); data.accounts.push(account); createdIds.push(account.recordId); created += 1; } } if (createdIds.length) { data.allRegularAccountIds = [...createdIds, ...data.allRegularAccountIds]; touchAllRegularOrder(data); } });
+    await mutateStore("导入验证器账号", (data) => {
+      const createdIds = [];
+      for (const entry of entries) {
+        const site = text(entry.site), username = String(entry.username || "");
+        if (!site || !text(entry.secret)) { skipped += 1; continue; }
+        const existing = data.accounts.find((a) => !a.isDeleted && !a.isPermanentlyDeleted && a.username === username && a.sites.some((s) => s.toLowerCase() === site.toLowerCase()));
+        if (existing) {
+          existing.totpSecret = text(entry.secret);
+          existing.totpUpdatedAtMs = now();
+          existing.totpUpdatedDeviceName = data.deviceName || "Chrome";
+          existing.updatedAtMs = now();
+          updated += 1;
+        } else {
+          const account = normalizeAccount({ recordId: id("account"), sites: [site], username, totpSecret: text(entry.secret), createdAtMs: now(), updatedAtMs: now() });
+          data.accounts.push(account);
+          setMembership(data, account, [FIXED_NEW_ACCOUNT_FOLDER_ID]);
+          createdIds.push(account.recordId);
+          created += 1;
+        }
+      }
+      if (createdIds.length) {
+        data.allRegularAccountIds = [...createdIds, ...data.allRegularAccountIds];
+        touchAllRegularOrder(data);
+      }
+    }, expectedRevision);
     return { created, updated, skipped };
   }
   globalThis.__PASS_EXTENSION_INVOKE__ = invokeCommand;

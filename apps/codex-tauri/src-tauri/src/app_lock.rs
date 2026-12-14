@@ -111,7 +111,13 @@ struct SessionInner {
     /// When the main window last lost focus while OnBackground is active.
     /// `None` means the window is currently focused (or focus is irrelevant).
     blurred_since_ms: Option<i64>,
+    failed_unlock_attempts: u32,
+    unlock_locked_until_ms: i64,
 }
+
+const UNLOCK_FREE_ATTEMPTS: u32 = 3;
+const UNLOCK_BASE_COOLDOWN_MS: i64 = 1_000;
+const UNLOCK_MAX_COOLDOWN_MS: i64 = 60_000;
 
 pub struct AppLockState {
     inner: Mutex<SessionInner>,
@@ -125,6 +131,8 @@ impl Default for AppLockState {
                 session_key: None,
                 last_activity_ms: now_ms(),
                 blurred_since_ms: None,
+                failed_unlock_attempts: 0,
+                unlock_locked_until_ms: 0,
             }),
         }
     }
@@ -583,6 +591,16 @@ impl AppLockState {
             drop(guard);
             return Ok(self.public_state(data_dir));
         }
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let now = now_ms();
+            if guard.unlock_locked_until_ms > now {
+                let wait_secs = (guard.unlock_locked_until_ms - now + 999) / 1000;
+                return Err(format!(
+                    "主密码连续错误次数过多，请等待 {wait_secs} 秒后重试"
+                ));
+            }
+        }
         let salt = STANDARD
             .decode(&record.salt_b64)
             .map_err(|_| "锁配置损坏".to_string())?;
@@ -592,6 +610,15 @@ impl AppLockState {
             .map_err(|_| "锁配置损坏".to_string())?;
         let actual = Sha256::digest(key);
         if !timing_eq(&actual, &expected) {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.failed_unlock_attempts = guard.failed_unlock_attempts.saturating_add(1);
+            if guard.failed_unlock_attempts > UNLOCK_FREE_ATTEMPTS {
+                let shift = (guard.failed_unlock_attempts - UNLOCK_FREE_ATTEMPTS - 1).min(6);
+                let cooldown = UNLOCK_BASE_COOLDOWN_MS
+                    .saturating_mul(1_i64 << shift)
+                    .min(UNLOCK_MAX_COOLDOWN_MS);
+                guard.unlock_locked_until_ms = now_ms().saturating_add(cooldown);
+            }
             return Err("主密码错误".into());
         }
         let data_key = if let Some(wrapped) = &record.wrapped_vault_key {
@@ -611,6 +638,8 @@ impl AppLockState {
         guard.unlocked = true;
         guard.session_key = Some(Zeroizing::new(key));
         guard.last_activity_ms = now_ms();
+        guard.failed_unlock_attempts = 0;
+        guard.unlock_locked_until_ms = 0;
         drop(guard);
         if secrets_path(data_dir).is_file() {
             let (token, sync_key) = self.open_sync_secrets(data_dir)?;
@@ -676,6 +705,8 @@ impl AppLockState {
         guard.unlocked = true;
         guard.session_key = Some(Zeroizing::new(key));
         guard.last_activity_ms = now_ms();
+        guard.failed_unlock_attempts = 0;
+        guard.unlock_locked_until_ms = 0;
         drop(guard);
         Ok(self.public_state(data_dir))
     }
@@ -1405,6 +1436,33 @@ mod tests {
             state.open_sync_secrets(&dir).expect("open secrets"),
             ("sync-token".to_string(), "sync-key".to_string())
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unlock_throttles_after_three_wrong_passwords() {
+        let dir = test_dir("unlock-throttle");
+        let state = AppLockState::default();
+        state
+            .enable(
+                &dir,
+                "correct horse battery staple",
+                "correct horse battery staple",
+                5,
+                AppLockPolicy::OnceUntilQuit,
+                false,
+                60,
+            )
+            .expect("enable lock");
+        state.lock_now(&dir);
+        for _ in 0..3 {
+            assert!(state.unlock(&dir, "wrong").is_err());
+        }
+        assert_eq!(state.unlock(&dir, "wrong").unwrap_err(), "主密码错误");
+        let err = state
+            .unlock(&dir, "correct horse battery staple")
+            .expect_err("4th failure must activate cooldown");
+        assert!(err.contains("等待"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

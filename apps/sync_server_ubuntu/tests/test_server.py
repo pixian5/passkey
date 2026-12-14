@@ -69,8 +69,10 @@ class PassSyncServerTests(unittest.TestCase):
     def test_repository_restricts_database_files_and_uses_full_durability(self) -> None:
         db_path = Path(self.temp_dir.name) / "private.sqlite3"
         repository = server_module.PayloadRepository(db_path)
-        self.assertEqual(db_path.parent.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            # Windows 使用 ACL，不能将 POSIX 模式位当作真实权限；Linux 继续严格验收。
+            self.assertEqual(db_path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
         with repository._managed_connect() as connection:
             self.assertEqual(connection.execute("PRAGMA synchronous;").fetchone()[0], 2)
 
@@ -903,6 +905,12 @@ class PassSyncServerTests(unittest.TestCase):
             )
         self.assertEqual(context.exception.code, 413)
         context.exception.close()
+
+    def test_default_max_body_bytes_supports_multi_megabyte_vaults_and_busy_timeout(self) -> None:
+        self.assertGreaterEqual(server_module.AppConfig("127.0.0.1", 0, Path("db"), {}).max_body_bytes, 8 * 1024 * 1024)
+        with self.server.repository._managed_connect() as connection:
+            timeout = connection.execute("PRAGMA busy_timeout;").fetchone()[0]
+        self.assertGreaterEqual(timeout, 15000)
 
 
 class ServiceVersionTests(unittest.TestCase):

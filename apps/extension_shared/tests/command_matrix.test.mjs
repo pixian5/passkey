@@ -141,3 +141,56 @@ test("Chrome Web 管理页可列出并恢复后台同步快照", async () => {
   assert.equal(restored.message, "本地安全快照已恢复");
   assert.ok(backgroundMessages.some((message) => message.type === "PASS_SYNC_SNAPSHOT_RESTORE" && message.payload?.snapshotId === "sync-snapshot-1"));
 });
+
+test("Chrome 管理页全量写命令支持 expectedRevision，且撤销栈仅保留单份快照", async () => {
+  const account = await invoke("create_account", { input: { sites: ["cas-ext.invalid"], username: "u1" } });
+  const folder = await invoke("create_folder", { name: "Work" });
+  const stale = (await invoke("get_app_state")).businessRevision - 1;
+
+  for (const [cmd, args] of [
+    ["soft_delete_account", { id: account.recordId, expectedRevision: stale }],
+    ["soft_delete_accounts", { accountIds: [account.recordId], expectedRevision: stale }],
+    ["set_accounts_folders", { accountIds: [account.recordId], folderIds: [folder.id], expectedRevision: stale }],
+    ["set_accounts_pinned", { accountIds: [account.recordId], pinned: true, expectedRevision: stale }],
+    ["toggle_account_pin", { id: account.recordId, expectedRevision: stale }],
+    ["rename_folder", { id: folder.id, name: "Renamed", expectedRevision: stale }],
+    ["delete_folder", { id: folder.id, expectedRevision: stale }],
+    ["reorder_accounts", { orderedIds: [account.recordId], scopeId: "all", expectedRevision: stale }],
+    ["reorder_folders", { orderedIds: [folder.id], expectedRevision: stale }],
+    ["undo_last_operation", { expectedRevision: stale }],
+    ["import_browser_csv_text", { content: "url,username,password\nhttps://csv-ext.invalid,u,p\n", expectedRevision: stale }],
+    ["import_google_authenticator_totp", { entries: [{ site: "ga-ext.invalid", username: "u", secret: "JBSWY3DPEHPK3PXP" }], expectedRevision: stale }],
+  ]) {
+    await assert.rejects(() => invoke(cmd, args), /LOCAL_CHANGED/, `${cmd} 必须拒绝过期 expectedRevision`);
+  }
+
+  // 撤销与重做只存单份 payload 快照（不重复存 before+after），并能往返恢复。
+  const workspace = storage.get("pass.web.workspace.bridge.v1");
+  assert.ok(workspace.undo.length > 0);
+  const latestUndo = workspace.undo.at(-1);
+  assert.equal("before" in latestUndo, false);
+  assert.equal("after" in latestUndo, false);
+  assert.ok(latestUndo.payload);
+
+  await invoke("undo_last_operation");
+  assert.equal((await invoke("get_app_state")).folders.some((item) => item.id === folder.id), false);
+  await invoke("redo_last_operation");
+  assert.equal((await invoke("get_app_state")).folders.some((item) => item.id === folder.id), true);
+});
+
+test("同一业务版本的并发管理页操作只提交一条，并允许撤销和重做", async () => {
+  const account = await invoke("create_account", { input: { sites: ["race.invalid"], username: "u" } });
+  const revision = (await invoke("get_app_state")).businessRevision;
+  const results = await Promise.allSettled([
+    invoke("set_accounts_pinned", { accountIds: [account.recordId], pinned: true, expectedRevision: revision }),
+    invoke("soft_delete_account", { id: account.recordId, expectedRevision: revision }),
+  ]);
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.match(String(results.find((result) => result.status === "rejected").reason), /LOCAL_CHANGED/);
+  const after = await invoke("get_app_state");
+  assert.equal(after.businessRevision, revision + 1);
+  await invoke("undo_last_operation", { expectedRevision: after.businessRevision });
+  const undone = await invoke("get_app_state");
+  assert.equal(undone.activeAccounts.find((item) => item.recordId === account.recordId).isPinned, false);
+  await invoke("redo_last_operation", { expectedRevision: undone.businessRevision });
+});

@@ -1,0 +1,4 @@
+# Shell 脚本在 Windows 工作区也保持 LF，直接打包到 Linux 后可正常执行。
+*.sh text eol=lf
+*.zsh text eol=lf
+**/gradlew text eol=lf

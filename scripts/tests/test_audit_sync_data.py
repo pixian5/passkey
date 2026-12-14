@@ -83,7 +83,7 @@ class AuditSyncDataTests(unittest.TestCase):
         self.assertFalse(report["encryptedRows"])
 
     def test_default_paths_include_group_container_database(self) -> None:
-        paths = [str(path) for path in audit_sync_data.default_paths()]
+        paths = [path.as_posix() for path in audit_sync_data.default_paths()]
         self.assertTrue(any("Group Containers/group.com.pass.desktop.shared/pass-mac/pass.db" in path for path in paths))
 
 

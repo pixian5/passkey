@@ -31,7 +31,14 @@ PASS_WEB_DATA_DIR=./data
 PASS_WEB_STATIC_DIR=../codex-tauri/dist
 PASS_WEB_AUTH_TOKEN=（仅回环监听可留空；非回环必须设置）
 PASS_WEB_TRUSTED_LOOPBACK_PROXY=0
+PASS_WEB_MAX_BODY_BYTES=33554432
+PASS_WEB_ALLOWED_HOSTS=（可信反向代理使用的主机名，逗号分隔）
+PASS_WEB_ALLOWED_ORIGINS=（允许调用 API 的完整来源，逗号分隔）
 ```
+
+网页默认检查 Host（主机）与 Origin（来源）、拒绝跨站 API（应用接口）请求，并给页面和接口加安全响应头。主密码错误会触发最长 60 秒的指数退避；解锁计算返回时检查状态代次，避免覆盖期间的改密、锁定或保存。显式允许来源不会代替访问令牌认证。
+
+历史载荷分条加密保存在 `history/`；轻量索引与主库密文一次原子提交，成功后才回收旧载荷。旧格式首次打开或解锁前，在数据目录创建 `history-migration-backup-*` 备份；之后启用主密码也会保护备份中的裸密钥。备份和恢复需要复制完整数据目录，单独复制主库及密钥只恢复当前业务记录，不包含历史载荷。
 
 ## Docker
 
@@ -69,6 +76,7 @@ docker compose up -d --build
 
 ```bash
 cargo test --locked
+node ../../scripts/test_pass_web_faults.mjs target/debug/pass-web
 cd /Users/x/code/pass
 bash scripts/test_all.sh
 # 生命周期/重启验证需要 Docker daemon：

@@ -2,6 +2,8 @@
 target/
 apps/codex-tauri/src-tauri/resources/pass-biometric-helper
 apps/codex-tauri/src-tauri/gen/schemas/windows-schema.json
+# 各平台自动生成的权限模式由 Tauri 构建重建，避免本机构建导致跨平台漂移。
+apps/codex-tauri/src-tauri/gen/schemas/
 apps/extension_shared/node_modules/
 apps/extension_shared/dist/
 apps/extension_firefox/build/

@@ -143,6 +143,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --manifest-path apps/pass-web/Cargo.toml --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --manifest-path apps/pass-web/Cargo.toml --locked
+      - name: 网页实际进程故障与解锁竞争回归
+        run: node scripts/test_pass_web_faults.mjs apps/pass-web/target/debug/pass-web
 
   quality-gates:
     runs-on: ubuntu-latest

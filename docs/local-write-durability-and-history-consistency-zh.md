@@ -33,12 +33,12 @@
 |---|---|
 | Tauri | `save_account_folder_order_atomic` / `save_payload_atomic` |
 | Swift | `LocalSQLiteStore.transaction` + `saveCoreCollectionsAtomically` |
-| Web | 单文件 vault；失败时整份 `VaultData` 回滚 |
+| Web | 主库和轻量历史索引同文件提交；分条历史载荷预写，提交成功后回收 |
 
 ### 2.2 失败回滚
 
 - 命令失败时，内存状态必须回到最近一次成功落盘状态。
-- Web 本地命令通过 `run_local_command` 包一层：先备份 `VaultData`，失败后恢复。
+- Web 本地命令通过 `run_local_command` 包一层：先处理超时锁定，再备份 `VaultData`，失败后恢复。不能把超时前的明文和密钥随失败回滚恢复。
 - Web 网络命令（同步/服务器版本）在锁外执行网络 I/O；worker 只改内存副本，最终由 vault 锁内 CAS 落盘，提交前若本地已变化，拒绝覆盖并要求重新同步。
 - Tauri 网络同步回调在 SQLite 事务内完成读取、比较和写入；不会在 CAS 检查后被另一个本地写入插入。
 - Swift 单集合保存失败时从 SQLite 重新读取并恢复内存。
@@ -48,6 +48,7 @@
 - 撤销栈忽略与当前 payload 完全相同的 no-op 条目（Tauri：`latest_distinct_undo`；Web：撤销时跳过相同 payload）。
 - 本地安全快照可在业务写入前创建；**撤销栈只在业务写入成功后提交**（Tauri：同步回调 CAS 成功后写入 `operation_history`；Web/Swift 同步同样在实际写入路径创建历史）。
 - 同步写入本地前仍创建本地安全快照。
+- 2.2.9 的 Web 历史载荷独立加密；轻量索引存进主库，不再独立提交。保存、撤销和重做均只有一个主库提交点，未引用载荷仅在主库提交后或加载后回收。迁移前备份旧存储，保留恢复点。
 - 操作历史只保留动作摘要；密码、TOTP、恢复码、备注不得进入历史。扩展读取旧历史时自动脱敏并重存；中英文旧格式都要识别。
 
 ### 2.4 文件耐久性

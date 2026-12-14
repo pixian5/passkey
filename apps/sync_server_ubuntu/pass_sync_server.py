@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -67,7 +68,7 @@ class AppConfig:
     port: int
     db_path: Path
     token_scopes: dict[str, str]
-    max_body_bytes: int = 2 * 1024 * 1024
+    max_body_bytes: int = 8 * 1024 * 1024
     allow_plaintext: bool = True
     allow_open: bool = False
     tls_cert_path: Path | None = None
@@ -133,8 +134,9 @@ class PayloadRepository:
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path)
+        connection = sqlite3.connect(self.db_path, timeout=15.0)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout=15000;")
         connection.execute("PRAGMA journal_mode=WAL;")
         # This is the authority for password-sync history.  FULL is slower
         # than NORMAL, but avoids acknowledging a write that can disappear
@@ -817,6 +819,10 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
                 {"error": error.code, "message": error.message},
                 head_only=head_only if expect_body is False else False,
             )
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # 客户端已断开时无法再发送 500，保留诊断即可，避免二次异常污染错误统计。
+            LOGGER.debug("Client disconnected before response completed", exc_info=True)
+            self.close_connection = True
         except Exception:
             self.server.record_error()
             LOGGER.exception("Unhandled request failure")
@@ -1170,7 +1176,14 @@ class PassSyncHTTPServer(ThreadingHTTPServer):
             + body
         )
         try:
+            # 先读取一小段请求，避免 Windows 立即关闭带未读数据的连接而发送 RST。
+            request.settimeout(0.1)
+            try:
+                request.recv(4096)
+            except OSError:
+                pass
             request.sendall(response)
+            request.shutdown(socket.SHUT_WR)
         except OSError:
             pass
 
@@ -1215,12 +1228,16 @@ class PassSyncHTTPServer(ThreadingHTTPServer):
         if not authorization_header:
             raise RequestError(HTTPStatus.UNAUTHORIZED, "AUTH_REQUIRED", "缺少 Bearer Token。")
         scheme, _, token = authorization_header.partition(" ")
-        if scheme.lower() != "bearer" or not token.strip():
+        provided = token.strip()
+        if scheme.lower() != "bearer" or not provided:
             raise RequestError(HTTPStatus.UNAUTHORIZED, "AUTH_INVALID", "Bearer Token 格式错误。")
-        scope = self.config.token_scopes.get(token.strip())
-        if scope is None:
+        matched_scope: str | None = None
+        for expected_token, candidate_scope in self.config.token_scopes.items():
+            if hmac.compare_digest(provided.encode("utf-8"), expected_token.encode("utf-8")):
+                matched_scope = candidate_scope
+        if matched_scope is None:
             raise RequestError(HTTPStatus.FORBIDDEN, "AUTH_FORBIDDEN", "Token 无效。")
-        return scope
+        return matched_scope
 
 
 def parse_and_validate_bundle(raw_body: bytes, *, allow_plaintext: bool = True) -> tuple[str, str, int]:
@@ -1348,7 +1365,7 @@ def load_config() -> AppConfig:
         port=int(os.environ.get("PASS_SYNC_PORT", "53333")),
         db_path=db_path,
         token_scopes=token_scopes,
-        max_body_bytes=max(1024, int(os.environ.get("PASS_SYNC_MAX_BODY_BYTES", str(2 * 1024 * 1024)))),
+        max_body_bytes=max(1024, int(os.environ.get("PASS_SYNC_MAX_BODY_BYTES", str(8 * 1024 * 1024)))),
         rate_limit_per_minute=max(10, int(os.environ.get("PASS_SYNC_RATE_LIMIT_PER_MINUTE", "120"))),
         client_timeout_seconds=max(1.0, float(os.environ.get("PASS_SYNC_CLIENT_TIMEOUT_SECONDS", "15"))),
         max_concurrent_requests=max(1, int(os.environ.get("PASS_SYNC_MAX_CONCURRENT_REQUESTS", "32"))),

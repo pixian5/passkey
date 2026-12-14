@@ -1,11 +1,15 @@
+mod history_store;
+mod http_security;
+
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
 };
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, StatusCode, Uri},
+    middleware,
     response::{IntoResponse, Response},
     routing::{any, get, post},
     Json, Router,
@@ -15,6 +19,10 @@ use base64::{
     Engine as _,
 };
 use fs2::FileExt;
+use history_store::{HistoryEntryMeta, HistoryIndex, SnapshotEntryMeta};
+use http_security::{
+    max_body_bytes_from_env, security_middleware, HttpSecurityConfig, UnlockThrottle,
+};
 use pass_csvio::{browser_csv_to_account_drafts, build_csv, host_from_site_value};
 use pass_merge::v2::{
     evaluate_sync_safety, mark_folder_membership, normalize_all_regular_order,
@@ -46,6 +54,7 @@ use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
 use url::Url;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const KEY_FILE: &str = "pass-web-vault-key-v1";
 const KEY_WRAPPER_FILE: &str = "pass-web-vault-key-wrapper-v1.json";
@@ -65,6 +74,9 @@ const SYNC_OUTBOX_MAX_DELAY_MS: i64 = 60 * 60 * 1_000;
 #[derive(Clone)]
 struct AppState {
     vault: Arc<Mutex<Vault>>,
+    unlock_throttle: Arc<UnlockThrottle>,
+    /// 串行处理昂贵的解锁验证，防止并发请求同时绕过失败退避。
+    unlock_gate: Arc<Mutex<()>>,
     auth_token: String,
     static_dir: PathBuf,
     _instance_guard: Arc<InstanceGuard>,
@@ -166,9 +178,12 @@ struct VaultData {
     folder_order_updated_device_name: String,
     ui_prefs: Value,
     sync_settings: Value,
+    /// 旧版单文件内嵌历史仅用于向分条加密存储迁移，新保存时为空且不再序列化。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     undo: Vec<HistoryItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     redo: Vec<HistoryItem>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     snapshots: Vec<LocalSnapshot>,
     #[serde(default)]
     sync_outbox: Vec<SyncOutboxItem>,
@@ -176,6 +191,9 @@ struct VaultData {
     lock: WebLockData,
     #[serde(default)]
     business_revision: i64,
+    /// 轻量历史索引随主库同一次加密、原子替换，避免双文件提交不一致。
+    #[serde(default)]
+    history_index: Option<HistoryIndex>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +229,18 @@ struct VaultKeyWrapper {
     nonce_b64: String,
     ciphertext_b64: String,
     iterations: u32,
+    #[serde(default = "default_idle_lock_minutes")]
+    idle_lock_minutes: u32,
+    #[serde(default = "default_lock_policy")]
+    lock_policy: String,
+    #[serde(default)]
+    prefer_biometrics: bool,
+    #[serde(default = "default_background_lock_delay")]
+    background_lock_delay_seconds: u32,
+}
+
+fn default_lock_policy() -> String {
+    "onceUntilQuit".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,11 +278,20 @@ fn default_background_lock_delay() -> u32 {
 }
 
 #[derive(Clone)]
+struct StagedHistoryBegin {
+    title: String,
+    created_at_ms: i64,
+    payload: SyncPayload,
+}
+
+#[derive(Clone)]
 struct Vault {
     dir: PathBuf,
     data: VaultData,
-    key: Option<[u8; 32]>,
+    key: Option<Zeroizing<[u8; 32]>>,
     key_wrapper: Option<VaultKeyWrapper>,
+    history_index: HistoryIndex,
+    staged_history: Vec<StagedHistoryBegin>,
     locked: bool,
     last_activity_ms: i64,
     persist_enabled: bool,
@@ -262,6 +301,8 @@ struct Vault {
     defer_persist: bool,
     /// 本地命令期间以业务集合为版本依据，设置保存不使账号表单失效。
     revision_basis: Option<(i64, SyncPayload)>,
+    /// 任意持久化或锁状态变化都会递增，拒绝锁外密码计算返回的过期结果。
+    state_epoch: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -433,10 +474,25 @@ fn load_or_create_raw_key(dir: &FsPath) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
+fn sync_dir_durable(dir: &FsPath, description: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|e| format!("持久化{description}失败：{e}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, description);
+        Ok(())
+    }
+}
+
 fn write_private_atomic(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<(), String> {
     private_dir_result(dir)?;
     let path = dir.join(name);
-    let temp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
+    // 临时名不重复目标文件名，降低 Windows 深层备份路径触及长度上限的概率。
+    let temp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -447,11 +503,34 @@ fn write_private_atomic(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<(), St
         .map_err(|e| format!("持久化 {name} 临时文件失败：{e}"))?;
     drop(file);
     private_file(&temp);
-    fs::rename(&temp, &path).map_err(|e| format!("更新 {name} 失败：{e}"))?;
+    if let Err(error) = replace_private_file(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("更新 {name} 失败：{error}"));
+    }
     private_file(&path);
-    fs::File::open(dir)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|e| format!("持久化 Web vault 目录失败：{e}"))
+    sync_dir_durable(dir, " Web vault 目录")
+}
+
+#[cfg(not(windows))]
+fn replace_private_file(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_private_file(from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let from: Vec<_> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<_> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // 安全：两个路径均以 NUL 结尾且在调用期间存活；替换已有文件并要求写穿。
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn write_private_staged(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -495,7 +574,8 @@ fn finish_staged_file(
         ));
     }
     if staged.exists() {
-        fs::rename(&staged, &target).map_err(|e| format!("完成{description}事务失败：{e}"))?;
+        replace_private_file(&staged, &target)
+            .map_err(|e| format!("完成{description}事务失败：{e}"))?;
     }
     private_file(&target);
     Ok(())
@@ -581,13 +661,9 @@ fn recover_lock_transaction(dir: &FsPath) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("清理旧 Web vault 密钥凭据失败：{error}")),
     }
-    fs::File::open(dir)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|e| format!("持久化 Web 应用锁事务失败：{e}"))?;
+    sync_dir_durable(dir, " Web 应用锁事务")?;
     fs::remove_file(&transaction_path).map_err(|e| format!("清理 Web 应用锁事务失败：{e}"))?;
-    fs::File::open(dir)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|e| format!("持久化 Web 应用锁事务清理失败：{e}"))
+    sync_dir_durable(dir, " Web 应用锁事务清理")
 }
 
 fn read_key_wrapper(dir: &FsPath) -> Result<Option<VaultKeyWrapper>, String> {
@@ -610,16 +686,20 @@ fn write_key_wrapper(dir: &FsPath, wrapper: &VaultKeyWrapper) -> Result<(), Stri
     write_private_atomic(dir, KEY_WRAPPER_FILE, &encoded)
 }
 
-fn wrap_vault_key(password: &str, key: &[u8; 32]) -> Result<VaultKeyWrapper, String> {
+fn wrap_vault_key_with_policy(
+    password: &str,
+    key: &[u8; 32],
+    lock: &WebLockData,
+) -> Result<VaultKeyWrapper, String> {
     if password.is_empty() {
         return Err("主密码不能为空".into());
     }
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
-    let wrapping_key = derive_web_lock_key(password, &salt, LOCK_PBKDF2_ITERS);
+    let wrapping_key = Zeroizing::new(derive_web_lock_key(password, &salt, LOCK_PBKDF2_ITERS));
     let mut nonce = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce);
-    let cipher = Aes256Gcm::new_from_slice(&wrapping_key).map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&*wrapping_key).map_err(|e| e.to_string())?;
     let ciphertext = cipher
         .encrypt(
             Nonce::from_slice(&nonce),
@@ -629,17 +709,34 @@ fn wrap_vault_key(password: &str, key: &[u8; 32]) -> Result<VaultKeyWrapper, Str
             },
         )
         .map_err(|_| "包装 Web vault 密钥失败".to_string())?;
+    let lock_policy = if lock.lock_policy.trim().is_empty() {
+        default_lock_policy()
+    } else {
+        lock.lock_policy.clone()
+    };
     Ok(VaultKeyWrapper {
         version: 1,
         salt_b64: STANDARD.encode(salt),
-        verifier_b64: STANDARD.encode(Sha256::digest(wrapping_key)),
+        verifier_b64: STANDARD.encode(Sha256::digest(*wrapping_key)),
         nonce_b64: STANDARD.encode(nonce),
         ciphertext_b64: STANDARD.encode(ciphertext),
         iterations: LOCK_PBKDF2_ITERS,
+        idle_lock_minutes: lock.idle_lock_minutes.clamp(1, 60),
+        lock_policy,
+        prefer_biometrics: lock.prefer_biometrics,
+        background_lock_delay_seconds: lock.background_lock_delay_seconds.clamp(0, 3600),
     })
 }
 
-fn unwrap_vault_key(password: &str, wrapper: &VaultKeyWrapper) -> Result<[u8; 32], String> {
+#[cfg(test)]
+fn wrap_vault_key(password: &str, key: &[u8; 32]) -> Result<VaultKeyWrapper, String> {
+    wrap_vault_key_with_policy(password, key, &WebLockData::default())
+}
+
+fn unwrap_vault_key(
+    password: &str,
+    wrapper: &VaultKeyWrapper,
+) -> Result<Zeroizing<[u8; 32]>, String> {
     let salt = STANDARD
         .decode(&wrapper.salt_b64)
         .map_err(|_| "Web vault 密钥包装 salt 无效".to_string())?;
@@ -652,27 +749,29 @@ fn unwrap_vault_key(password: &str, wrapper: &VaultKeyWrapper) -> Result<[u8; 32
     if salt.len() != 16 || nonce.len() != 12 || ciphertext.len() != 48 {
         return Err("Web vault 密钥包装格式无效".into());
     }
-    let wrapping_key = derive_web_lock_key(password, &salt, wrapper.iterations);
+    let wrapping_key = Zeroizing::new(derive_web_lock_key(password, &salt, wrapper.iterations));
     let expected = STANDARD
         .decode(&wrapper.verifier_b64)
         .map_err(|_| "Web vault 密钥包装验证值无效".to_string())?;
-    if !constant_time_equal(&Sha256::digest(wrapping_key), &expected) {
+    if !constant_time_equal(&Sha256::digest(*wrapping_key), &expected) {
         return Err("主密码错误".into());
     }
-    let cipher = Aes256Gcm::new_from_slice(&wrapping_key).map_err(|e| e.to_string())?;
-    let plain = cipher
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            aes_gcm::aead::Payload {
-                msg: &ciphertext,
-                aad: VAULT_KEY_WRAP_AAD,
-            },
-        )
-        .map_err(|_| "Web vault 密钥解包失败".to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&*wrapping_key).map_err(|e| e.to_string())?;
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                aes_gcm::aead::Payload {
+                    msg: &ciphertext,
+                    aad: VAULT_KEY_WRAP_AAD,
+                },
+            )
+            .map_err(|_| "Web vault 密钥解包失败".to_string())?,
+    );
     if plain.len() != 32 {
         return Err("Web vault 密钥长度无效".into());
     }
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&plain);
     Ok(key)
 }
@@ -716,24 +815,7 @@ fn save_data(dir: &FsPath, key: &[u8; 32], data: &VaultData) -> Result<(), Strin
     private_dir_result(dir)?;
     let raw = serde_json::to_vec(data).map_err(|e| format!("序列化 Web vault 失败：{e}"))?;
     let encrypted = encrypt(key, &raw)?;
-    let path = dir.join(VAULT_FILE);
-    let temp = dir.join(format!(".{VAULT_FILE}.{}.tmp", Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|e| format!("创建 Web vault 临时文件失败：{e}"))?;
-    file.write_all(&encrypted)
-        .and_then(|_| file.sync_all())
-        .map_err(|e| format!("持久化 Web vault 临时文件失败：{e}"))?;
-    drop(file);
-    private_file(&temp);
-    fs::rename(&temp, &path).map_err(|e| format!("更新 Web vault 失败：{e}"))?;
-    private_file(&path);
-    fs::File::open(dir)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|e| format!("持久化 Web vault 目录失败：{e}"))?;
-    Ok(())
+    write_private_atomic(dir, VAULT_FILE, &encrypted)
 }
 
 fn ensure_fixed_folder(data: &mut VaultData) {
@@ -815,6 +897,166 @@ fn mark_account_permanently_deleted(account: &mut PasswordAccount, now: i64, dev
     let _ = permanently_delete_account(account, now, device);
 }
 
+fn migrate_legacy_inline_history(
+    dir: &FsPath,
+    key: &[u8; 32],
+    data: &mut VaultData,
+    index: &mut HistoryIndex,
+) -> Result<bool, String> {
+    if data.undo.is_empty() && data.redo.is_empty() && data.snapshots.is_empty() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for item in data.undo.drain(..) {
+        let payload_id = Uuid::new_v4().to_string();
+        history_store::write_payload(dir, key, &payload_id, &item.payload)?;
+        index.undo.push(HistoryEntryMeta {
+            id: item.id,
+            title: item.title,
+            created_at_ms: item.created_at_ms,
+            payload_id,
+        });
+        changed = true;
+    }
+    while index.undo.len() > history_store::MAX_UNDO_ENTRIES {
+        index.undo.remove(0);
+    }
+    for item in data.redo.drain(..) {
+        let payload_id = Uuid::new_v4().to_string();
+        history_store::write_payload(dir, key, &payload_id, &item.payload)?;
+        index.redo.push(HistoryEntryMeta {
+            id: item.id,
+            title: item.title,
+            created_at_ms: item.created_at_ms,
+            payload_id,
+        });
+        changed = true;
+    }
+    for item in data.snapshots.drain(..) {
+        let payload_id = Uuid::new_v4().to_string();
+        history_store::write_payload(dir, key, &payload_id, &item.payload)?;
+        let (accounts, folders, passkeys) = history_store::visible_counts(&item.payload);
+        index.snapshots.push(SnapshotEntryMeta {
+            id: item.id,
+            created_at_ms: item.created_at_ms,
+            reason: item.reason,
+            accounts,
+            folders,
+            passkeys,
+            payload_id,
+        });
+        changed = true;
+    }
+    index
+        .snapshots
+        .sort_by_key(|item| std::cmp::Reverse(item.created_at_ms));
+    index
+        .snapshots
+        .truncate(history_store::MAX_SNAPSHOT_ENTRIES);
+    Ok(changed)
+}
+
+fn load_history_index(
+    dir: &FsPath,
+    key: &[u8; 32],
+    data: &VaultData,
+) -> Result<HistoryIndex, String> {
+    match &data.history_index {
+        Some(index) if index.version == 1 => Ok(index.clone()),
+        Some(_) => Err("Web 历史索引版本不受支持".into()),
+        None => history_store::load_index(dir, key),
+    }
+}
+
+/// 迁移前保留完整密文及对应密钥材料，原历史载荷也一起备份。
+fn backup_before_history_migration(dir: &FsPath, data: &VaultData) -> Result<(), String> {
+    if data.history_index.is_some() || !dir.join(VAULT_FILE).is_file() {
+        return Ok(());
+    }
+    let encrypted =
+        fs::read(dir.join(VAULT_FILE)).map_err(|e| format!("读取迁移备份源失败：{e}"))?;
+    let backup = dir.join(format!(
+        "history-migration-backup-{}",
+        &sha256_hex(&encrypted)[..16]
+    ));
+    private_dir(&backup)?;
+    for name in [
+        VAULT_FILE,
+        KEY_FILE,
+        KEY_WRAPPER_FILE,
+        history_store::HISTORY_INDEX_FILE,
+    ] {
+        let source = dir.join(name);
+        if source.is_file() {
+            let bytes = fs::read(&source).map_err(|e| format!("读取历史迁移备份失败：{e}"))?;
+            write_private_atomic(&backup, name, &bytes)?;
+        }
+    }
+    let old_history = dir.join(history_store::HISTORY_DIR_NAME);
+    if old_history.is_dir() {
+        let entries = fs::read_dir(old_history).map_err(|e| format!("读取旧历史目录失败：{e}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("读取旧历史项失败：{e}"))?;
+            if entry.file_type().map_err(|e| e.to_string())?.is_file() {
+                let bytes = fs::read(entry.path()).map_err(|e| e.to_string())?;
+                write_private_atomic(
+                    &backup.join("history"),
+                    &entry.file_name().to_string_lossy(),
+                    &bytes,
+                )?;
+            }
+        }
+    }
+    sync_dir_durable(dir, "历史迁移备份目录")?;
+    eprintln!(
+        "[Pass v{}] history_migration_backup_created",
+        env!("CARGO_PKG_VERSION")
+    );
+    Ok(())
+}
+
+fn protect_history_migration_backups(
+    dir: &FsPath,
+    key: &[u8; 32],
+    wrapper: &VaultKeyWrapper,
+) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| format!("读取迁移备份目录失败：{e}"))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("history-migration-backup-")
+            || !entry.file_type().map_err(|e| e.to_string())?.is_dir()
+        {
+            continue;
+        }
+        let backup = entry.path();
+        recover_lock_transaction(&backup)?;
+        let raw_path = backup.join(KEY_FILE);
+        if raw_path.is_file() {
+            let raw = Zeroizing::new(fs::read(&raw_path).map_err(|e| e.to_string())?);
+            if !constant_time_equal(&raw, key) {
+                return Err("迁移备份数据密钥不一致，拒绝删除唯一恢复材料".into());
+            }
+            // 包装和备份锁配置同事务提交，恢复后可继续用当前主密码改密或关闭保护。
+            let mut data = load_data(&backup, key)?;
+            data.lock = WebLockData {
+                enabled: true,
+                salt_b64: wrapper.salt_b64.clone(),
+                verifier_b64: wrapper.verifier_b64.clone(),
+                iterations: wrapper.iterations,
+                idle_lock_minutes: wrapper.idle_lock_minutes,
+                lock_policy: wrapper.lock_policy.clone(),
+                prefer_biometrics: wrapper.prefer_biometrics,
+                background_lock_delay_seconds: wrapper.background_lock_delay_seconds,
+            };
+            prepare_lock_transaction(&backup, key, &data, Some(wrapper))?;
+            recover_lock_transaction(&backup)?;
+        }
+    }
+    Ok(())
+}
+
 impl Vault {
     fn open(dir: PathBuf) -> Result<Self, String> {
         private_dir_result(&dir)?;
@@ -829,36 +1071,52 @@ impl Vault {
                 data: VaultData::default(),
                 key: None,
                 key_wrapper: Some(wrapper),
+                history_index: HistoryIndex::default(),
+                staged_history: Vec::new(),
                 locked: true,
                 last_activity_ms: now_ms(),
                 persist_enabled: true,
                 defer_persist: false,
                 revision_basis: None,
+                state_epoch: 0,
             });
         }
-        let key = load_or_create_raw_key(&dir)?;
-        let data = if path.exists() {
+        let key = Zeroizing::new(load_or_create_raw_key(&dir)?);
+        let mut data = if path.exists() {
             load_data(&dir, &key)?
         } else {
             VaultData::default()
         };
+        backup_before_history_migration(&dir, &data)?;
+        let needs_index_commit = data.history_index.is_none();
+        let mut history_index = load_history_index(&dir, &key, &data)?;
+        let migrated_history =
+            migrate_legacy_inline_history(&dir, &key, &mut data, &mut history_index)?;
         let was_enabled = data.lock.enabled && !data.lock.verifier_b64.trim().is_empty();
         let mut vault = Self {
             dir,
             data,
             key: Some(key),
             key_wrapper: None,
+            history_index,
+            staged_history: Vec::new(),
             locked: was_enabled,
             last_activity_ms: now_ms(),
             persist_enabled: true,
             defer_persist: false,
             revision_basis: None,
+            state_epoch: 0,
         };
         ensure_fixed_folder(&mut vault.data);
         normalize_order_state(&mut vault.data);
-        if !path.exists() {
+        if !path.exists() || migrated_history || needs_index_commit {
+            if path.exists() {
+                vault.revision_basis = Some((vault.data.business_revision, vault.payload()));
+            }
             vault.save()?;
+            vault.revision_basis = None;
         }
+        history_store::gc_unreferenced_files(&vault.dir, &vault.history_index);
         Ok(vault)
     }
     fn save(&mut self) -> Result<(), String> {
@@ -876,7 +1134,7 @@ impl Vault {
                 ));
             }
         }
-        self.data.business_revision = match &self.revision_basis {
+        let next_revision = match &self.revision_basis {
             Some((revision, payload)) => revision + i64::from(*payload != self.payload()),
             None => self.data.business_revision + 1,
         };
@@ -884,48 +1142,116 @@ impl Vault {
             .key
             .as_ref()
             .ok_or_else(|| "应用已锁定，无法写入 Web vault".to_string())?;
-        save_data(&self.dir, key, &self.data)
+        let mut next_index = self.history_index.clone();
+        for item in &self.staged_history {
+            history_store::record_begin(
+                &self.dir,
+                key,
+                &mut next_index,
+                &item.title,
+                item.created_at_ms,
+                &item.payload,
+            )?;
+        }
+        let mut next_data = self.data.clone();
+        next_data.business_revision = next_revision;
+        next_data.history_index = Some(next_index.clone());
+        save_data(&self.dir, key, &next_data)?;
+        // 主库原子替换成功后才能发布新索引、清空暂存和回收旧载荷。
+        self.data = next_data;
+        self.history_index = next_index;
+        self.staged_history.clear();
+        self.state_epoch = self.state_epoch.wrapping_add(1);
+        history_store::gc_unreferenced_files(&self.dir, &self.history_index);
+        Ok(())
     }
     fn commit_lock_configuration(&mut self, password: Option<&str>) -> Result<(), String> {
         let key = self
             .key
+            .as_ref()
             .ok_or_else(|| "应用已锁定，无法更新 Web vault 密钥保护".to_string())?;
         let wrapper = password
-            .map(|value| wrap_vault_key(value, &key))
+            .map(|value| wrap_vault_key_with_policy(value, key, &self.data.lock))
             .transpose()?;
-        prepare_lock_transaction(&self.dir, &key, &self.data, wrapper.as_ref())?;
+        if let Some(wrapper) = &wrapper {
+            protect_history_migration_backups(&self.dir, key, wrapper)?;
+        }
+        prepare_lock_transaction(&self.dir, key, &self.data, wrapper.as_ref())?;
         recover_lock_transaction(&self.dir)?;
         self.key_wrapper = wrapper;
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         Ok(())
     }
     fn is_locked(&self) -> bool {
         self.key.is_none() || (self.data.lock.enabled && self.locked)
     }
+    fn lock_and_clear_memory(&mut self) {
+        if let Some(wrapper) = self.key_wrapper.as_mut() {
+            if !self.data.lock.lock_policy.trim().is_empty() {
+                wrapper.lock_policy = self.data.lock.lock_policy.clone();
+                wrapper.idle_lock_minutes = self.data.lock.idle_lock_minutes.clamp(1, 60);
+                wrapper.prefer_biometrics = self.data.lock.prefer_biometrics;
+                wrapper.background_lock_delay_seconds =
+                    self.data.lock.background_lock_delay_seconds.clamp(0, 3600);
+            }
+            // 锁定后立即清除内存中的数据密钥、解密后的业务数据和历史索引。
+            self.key = None;
+            self.data = VaultData::default();
+            self.history_index = HistoryIndex::default();
+            self.staged_history.clear();
+        }
+        self.locked = true;
+        self.state_epoch = self.state_epoch.wrapping_add(1);
+    }
     fn protect_key(&mut self, password: &str) -> Result<(), String> {
         let key = self
             .key
+            .as_ref()
             .ok_or_else(|| "应用已锁定，无法保护 Web vault 密钥".to_string())?;
-        let wrapper = wrap_vault_key(password, &key)?;
+        let wrapper = wrap_vault_key_with_policy(password, key, &self.data.lock)?;
+        protect_history_migration_backups(&self.dir, key, &wrapper)?;
         write_key_wrapper(&self.dir, &wrapper)?;
         let raw_path = self.dir.join(KEY_FILE);
         if raw_path.exists() {
             fs::remove_file(&raw_path).map_err(|e| format!("删除明文 Web vault 密钥失败：{e}"))?;
-            fs::File::open(&self.dir)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|e| format!("持久化 Web vault 密钥迁移失败：{e}"))?;
+            sync_dir_durable(&self.dir, " Web vault 密钥迁移")?;
         }
         self.key_wrapper = Some(wrapper);
+        self.state_epoch = self.state_epoch.wrapping_add(1);
+        Ok(())
+    }
+    fn apply_unlocked_state(
+        &mut self,
+        key: Zeroizing<[u8; 32]>,
+        mut data: VaultData,
+        mut history_index: HistoryIndex,
+    ) -> Result<(), String> {
+        backup_before_history_migration(&self.dir, &data)?;
+        let needs_index_commit = data.history_index.is_none();
+        let migrated =
+            migrate_legacy_inline_history(&self.dir, &key, &mut data, &mut history_index)?;
+        ensure_fixed_folder(&mut data);
+        normalize_order_state(&mut data);
+        if migrated || needs_index_commit {
+            data.history_index = Some(history_index.clone());
+            save_data(&self.dir, &key, &data)?;
+        }
+        self.key = Some(key);
+        self.data = data;
+        self.history_index = history_index;
+        self.staged_history.clear();
+        self.locked = false;
+        self.state_epoch = self.state_epoch.wrapping_add(1);
+        self.touch();
+        history_store::gc_unreferenced_files(&self.dir, &self.history_index);
         Ok(())
     }
     fn unlock_with_password(&mut self, password: &str) -> Result<(), String> {
         if let Some(wrapper) = self.key_wrapper.clone() {
             let key = unwrap_vault_key(password, &wrapper)?;
             let data = load_data(&self.dir, &key)?;
-            self.key = Some(key);
-            self.data = data;
-            self.locked = false;
-            self.touch();
-            return Ok(());
+            let history_index = load_history_index(&self.dir, &key, &data)?;
+            return self.apply_unlocked_state(key, data, history_index);
         }
         let _ = verify_web_lock_password(&self.data.lock, password)?;
         self.protect_key(password)?;
@@ -972,7 +1298,7 @@ impl Vault {
             && now_ms().saturating_sub(self.last_activity_ms)
                 >= i64::from(self.data.lock.idle_lock_minutes) * 60_000
         {
-            self.locked = true;
+            self.lock_and_clear_memory();
         }
     }
     fn touch(&mut self) {
@@ -983,18 +1309,36 @@ impl Vault {
     }
     fn lock_public_state(&mut self) -> Value {
         if self.key.is_none() {
+            let (idle_lock_minutes, lock_policy, prefer_biometrics, background_lock_delay_seconds) =
+                if let Some(wrapper) = &self.key_wrapper {
+                    (
+                        wrapper.idle_lock_minutes.clamp(1, 60),
+                        if wrapper.lock_policy.trim().is_empty() {
+                            default_lock_policy()
+                        } else {
+                            wrapper.lock_policy.clone()
+                        },
+                        wrapper.prefer_biometrics,
+                        wrapper.background_lock_delay_seconds.clamp(0, 3600),
+                    )
+                } else {
+                    (5, default_lock_policy(), false, 60)
+                };
             return json!({
                 "enabled": true,
                 "locked": true,
-                "idleLockMinutes": 5,
+                "idleLockMinutes": idle_lock_minutes,
                 "hasPassword": true,
-                "lockPolicy": "onceUntilQuit",
-                "preferBiometrics": false,
-                "backgroundLockDelaySeconds": 60,
+                "lockPolicy": lock_policy,
+                "preferBiometrics": prefer_biometrics,
+                "backgroundLockDelaySeconds": background_lock_delay_seconds,
                 "biometricReady": false
             });
         }
         self.maybe_lock();
+        if self.key.is_none() {
+            return self.lock_public_state();
+        }
         json!({
             "enabled": self.data.lock.enabled,
             "locked": self.data.lock.enabled && self.locked,
@@ -1007,28 +1351,11 @@ impl Vault {
         })
     }
     fn begin(&mut self, title: &str) {
-        self.data.snapshots.push(LocalSnapshot {
-            id: Uuid::new_v4().to_string(),
-            created_at_ms: now_ms(),
-            reason: title.into(),
-            payload: self.payload(),
-        });
-        self.data
-            .snapshots
-            .sort_by_key(|item| std::cmp::Reverse(item.created_at_ms));
-        if self.data.snapshots.len() > 20 {
-            self.data.snapshots.truncate(20);
-        }
-        self.data.undo.push(HistoryItem {
-            id: Uuid::new_v4().to_string(),
+        self.staged_history.push(StagedHistoryBegin {
             title: title.into(),
             created_at_ms: now_ms(),
             payload: self.payload(),
         });
-        if self.data.undo.len() > 100 {
-            self.data.undo.remove(0);
-        }
-        self.data.redo.clear();
     }
 }
 
@@ -3024,16 +3351,106 @@ fn apply_account_folder_ids(v: &mut Vault, id: &str, ids: Vec<String>) -> Result
     Ok(())
 }
 
+fn is_read_only_local_command(command: &str, args: &Value) -> bool {
+    match command {
+        "health_check"
+        | "get_lock_state"
+        | "lock_touch"
+        | "lock_biometric_available"
+        | "lock_unlock_biometric"
+        | "get_app_state"
+        | "get_ui_prefs"
+        | "get_provision_draft"
+        | "get_ssh_credential"
+        | "get_sync_settings"
+        | "get_sync_outbox_status"
+        | "get_undo_status"
+        | "get_redo_status"
+        | "get_operation_history"
+        | "list_local_snapshots"
+        | "get_folder_duplicate_groups"
+        | "choose_export_directory"
+        | "sync_key_id"
+        | "generate_sync_encryption_key"
+        | "merge_sync_payloads"
+        | "export_csv"
+        | "export_csv_to_path"
+        | "export_browser_csv_cmd"
+        | "export_sync_bundle"
+        | "verify_sync_endpoint"
+        | "detect_existing_sync_service"
+        | "inspect_ssh_host_key_cmd"
+        | "trust_ssh_host_key_cmd"
+        | "provision_self_hosted_server" => true,
+        "import_sync_bundle_text" => !args.get("apply").and_then(Value::as_bool).unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn is_business_mutation_command(command: &str, args: &Value) -> bool {
+    match command {
+        "create_account"
+        | "update_account"
+        | "soft_delete_account"
+        | "soft_delete_accounts"
+        | "add_accounts_to_folders"
+        | "set_account_folders"
+        | "set_accounts_folders"
+        | "set_accounts_pinned"
+        | "restore_account"
+        | "restore_all_deleted_accounts"
+        | "hard_delete_account"
+        | "hard_delete_all_deleted_accounts"
+        | "create_folder"
+        | "rename_folder"
+        | "delete_folder"
+        | "configure_folder_site_rules"
+        | "deduplicate_folder"
+        | "toggle_account_pin"
+        | "reorder_accounts"
+        | "reorder_folders"
+        | "undo_last_operation"
+        | "redo_last_operation"
+        | "restore_local_snapshot"
+        | "import_browser_csv_text"
+        | "import_google_authenticator_totp" => true,
+        "import_sync_bundle_text" => args.get("apply").and_then(Value::as_bool).unwrap_or(false),
+        _ => false,
+    }
+}
+
 fn run_local_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String> {
-    let previous = v.clone();
-    v.revision_basis = Some((previous.data.business_revision, previous.payload()));
+    // 超时锁定发生在回滚快照之前，失败命令不能把已清除的密钥与明文恢复回来。
+    v.maybe_lock();
+    if is_read_only_local_command(command, &args) {
+        return do_command(v, command, args);
+    }
+    // 写命令只克隆当前活跃 VaultData（不含历史载荷），并在失败时完整回滚内存状态。
+    let prev_data = v.data.clone();
+    let prev_history_index = v.history_index.clone();
+    let prev_key = v.key.clone();
+    let prev_wrapper = v.key_wrapper.clone();
+    let prev_locked = v.locked;
+    let prev_activity = v.last_activity_ms;
+    let prev_basis = v.revision_basis.clone();
+    let prev_epoch = v.state_epoch;
+    v.staged_history.clear();
+    v.revision_basis = Some((prev_data.business_revision, v.payload()));
     match do_command(v, command, args) {
         Ok(result) => {
-            v.revision_basis = previous.revision_basis;
+            v.revision_basis = prev_basis;
             Ok(result)
         }
         Err(error) => {
-            *v = previous;
+            v.data = prev_data;
+            v.history_index = prev_history_index;
+            v.key = prev_key;
+            v.key_wrapper = prev_wrapper;
+            v.locked = prev_locked;
+            v.last_activity_ms = prev_activity;
+            v.staged_history.clear();
+            v.revision_basis = prev_basis;
+            v.state_epoch = prev_epoch;
             Err(error)
         }
     }
@@ -3056,6 +3473,9 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
     }
     if !lock_exempt {
         v.touch();
+    }
+    if is_business_mutation_command(command, &args) {
+        check_editor_revision(v, &args)?;
     }
     match command {
         "health_check" => Ok(json!({
@@ -3167,10 +3587,10 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             Ok(v.lock_public_state())
         }
         "lock_now" => {
-            if !v.data.lock.enabled {
+            if !v.data.lock.enabled && v.key_wrapper.is_none() {
                 return Ok(v.lock_public_state());
             }
-            v.locked = true;
+            v.lock_and_clear_memory();
             Ok(v.lock_public_state())
         }
         "lock_save_preferences" => {
@@ -3185,6 +3605,14 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             v.data.lock.idle_lock_minutes = arg(&args, "idleLockMinutes").unwrap_or(5u32).clamp(1, 60);
             v.data.lock.prefer_biometrics = arg(&args, "preferBiometrics").unwrap_or(false);
             v.data.lock.background_lock_delay_seconds = arg(&args, "backgroundLockDelaySeconds").unwrap_or(60u32).clamp(0, 3600);
+            if let Some(wrapper) = v.key_wrapper.as_mut() {
+                wrapper.lock_policy = v.data.lock.lock_policy.clone();
+                wrapper.idle_lock_minutes = v.data.lock.idle_lock_minutes;
+                wrapper.prefer_biometrics = v.data.lock.prefer_biometrics;
+                wrapper.background_lock_delay_seconds = v.data.lock.background_lock_delay_seconds;
+                let updated = wrapper.clone();
+                write_key_wrapper(&v.dir, &updated)?;
+            }
             v.touch();
             v.save()?;
             Ok(v.lock_public_state())
@@ -3354,59 +3782,65 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             v.save()?;
             Ok(json!(null))
         }
-        "get_undo_status" => Ok(serde_json::to_value(v.data.undo.last().map(|x| UndoStatus {
+        "get_undo_status" => Ok(serde_json::to_value(v.history_index.undo.last().map(|x| UndoStatus {
             title: x.title.clone(),
             created_at_ms: x.created_at_ms,
         }))
         .unwrap()),
-        "get_redo_status" => Ok(serde_json::to_value(v.data.redo.last().map(|x| UndoStatus {
+        "get_redo_status" => Ok(serde_json::to_value(v.history_index.redo.last().map(|x| UndoStatus {
             title: x.title.clone(),
             created_at_ms: x.created_at_ms,
         }))
         .unwrap()),
         "get_operation_history" => Ok(serde_json::to_value(
-            v.data
+            v.history_index
                 .undo
                 .iter()
                 .rev()
-                .chain(v.data.redo.iter().rev())
                 .map(|x| HistorySummary {
                     id: x.id.clone(),
                     title: x.title.clone(),
                     created_at_ms: x.created_at_ms,
-                    stack: if v.data.redo.iter().any(|r| r.id == x.id) {
-                        "redo".into()
-                    } else {
-                        "undo".into()
-                    },
+                    stack: "undo".into(),
                 })
+                .chain(v.history_index.redo.iter().rev().map(|x| HistorySummary {
+                    id: x.id.clone(),
+                    title: x.title.clone(),
+                    created_at_ms: x.created_at_ms,
+                    stack: "redo".into(),
+                }))
                 .collect::<Vec<_>>(),
         )
         .unwrap()),
         "list_local_snapshots" => Ok(serde_json::to_value(
-            v.data
+            v.history_index
                 .snapshots
                 .iter()
                 .map(|snapshot| LocalSnapshotSummary {
                     id: snapshot.id.clone(),
                     created_at_ms: snapshot.created_at_ms,
                     reason: snapshot.reason.clone(),
-                    accounts: visible_accounts(&snapshot.payload),
-                    folders: visible_folders(&snapshot.payload),
-                    passkeys: visible_passkeys(&snapshot.payload),
+                    accounts: snapshot.accounts,
+                    folders: snapshot.folders,
+                    passkeys: snapshot.passkeys,
                 })
                 .collect::<Vec<_>>(),
         )
         .unwrap()),
         "restore_local_snapshot" => {
             let snapshot_id: String = arg(&args, "snapshotId")?;
-            let payload = v
-                .data
+            let payload_id = v
+                .history_index
                 .snapshots
                 .iter()
                 .find(|snapshot| snapshot.id == snapshot_id)
-                .map(|snapshot| snapshot.payload.clone())
+                .map(|snapshot| snapshot.effective_payload_id().to_string())
                 .ok_or("未找到本地安全快照")?;
+            let key = v
+                .key
+                .as_ref()
+                .ok_or_else(|| "应用已锁定，无法读取本地安全快照".to_string())?;
+            let payload = history_store::read_payload(&v.dir, key, &payload_id)?;
             v.begin("恢复本地安全快照前自动备份");
             v.apply_payload(payload.clone());
             v.save()?;
@@ -3420,36 +3854,57 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             }))
         }
         "undo_last_operation" => {
+            let key = v
+                .key
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "应用已锁定，无法执行撤销".to_string())?;
             let current = v.payload();
-            while v
-                .data
-                .undo
-                .last()
-                .is_some_and(|entry| entry.payload == current)
-            {
-                v.data.undo.pop();
+            let mut chosen: Option<(HistoryEntryMeta, SyncPayload)> = None;
+            while let Some(entry) = v.history_index.undo.pop() {
+                let payload =
+                    history_store::read_payload(&v.dir, &key, entry.effective_payload_id())?;
+                if payload == current {
+                    continue;
+                }
+                chosen = Some((entry, payload));
+                break;
             }
-            let entry = v.data.undo.pop().ok_or("没有可撤销的本地操作")?;
-            v.data.redo.push(HistoryItem {
+            let (entry, target_payload) = chosen.ok_or("没有可撤销的本地操作")?;
+            let current_payload_id = Uuid::new_v4().to_string();
+            history_store::write_payload(&v.dir, &key, &current_payload_id, &current)?;
+            v.history_index.redo.push(HistoryEntryMeta {
                 id: entry.id.clone(),
                 title: entry.title.clone(),
                 created_at_ms: now_ms(),
-                payload: current,
+                payload_id: current_payload_id,
             });
-            v.apply_payload(entry.payload);
+            v.apply_payload(target_payload);
             v.save()?;
             Ok(json!({ "message": format!("已撤销：{}", entry.title) }))
         }
         "redo_last_operation" => {
-            let entry = v.data.redo.pop().ok_or("没有可重做的本地操作")?;
+            let key = v
+                .key
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "应用已锁定，无法执行重做".to_string())?;
+            let entry = v.history_index.redo.pop().ok_or("没有可重做的本地操作")?;
+            let target_payload =
+                history_store::read_payload(&v.dir, &key, entry.effective_payload_id())?;
             let current = v.payload();
-            v.data.undo.push(HistoryItem {
+            let current_payload_id = Uuid::new_v4().to_string();
+            history_store::write_payload(&v.dir, &key, &current_payload_id, &current)?;
+            v.history_index.undo.push(HistoryEntryMeta {
                 id: entry.id.clone(),
                 title: entry.title.clone(),
                 created_at_ms: now_ms(),
-                payload: current,
+                payload_id: current_payload_id,
             });
-            v.apply_payload(entry.payload);
+            while v.history_index.undo.len() > history_store::MAX_UNDO_ENTRIES {
+                v.history_index.undo.remove(0);
+            }
+            v.apply_payload(target_payload);
             v.save()?;
             Ok(json!({ "message": format!("已重做：{}", entry.title) }))
         }
@@ -3625,6 +4080,7 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             let device = v.data.device_name.clone();
             let a = account_mut(&mut v.data.accounts, &id).ok_or("未找到账号")?;
             let _ = soft_delete_account(a, now, &device);
+            normalize_order_state(&mut v.data);
             v.save()?;
             Ok(json!(null))
         }
@@ -4533,8 +4989,12 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
         }
         "choose_export_directory" => Ok(json!(v.dir.to_string_lossy().to_string())),
         "export_sync_bundle" => {
-            let path: Option<String> = arg(&args, "path").unwrap_or(None);
-            let out = safe_export_target(&v.dir, path.as_deref(), &format!("pass-sync-bundle-{}.json", now_ms()))?;
+            let requested_path: Option<String> = arg(&args, "path").unwrap_or(None);
+            let explicit_path = requested_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let default_name = format!("pass-sync-bundle-{}.json", now_ms());
             let key = v
                 .data
                 .sync_settings
@@ -4542,11 +5002,23 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let bytes = encrypt_sync_document(&bundle_document(v), key)?;
-            fs::write(&out, &bytes).map_err(|e| format!("写入同步包失败：{e}"))?;
+            let (display_path, download_name) = if let Some(target_arg) = explicit_path {
+                let out = safe_export_target(&v.dir, Some(target_arg), &default_name)?;
+                let parent = out.parent().ok_or("导出路径缺少父目录")?;
+                let file_name = out
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or("导出文件名无效")?;
+                write_private_atomic(parent, file_name, &bytes)?;
+                (out.to_string_lossy().to_string(), file_name.to_string())
+            } else {
+                // 浏览器直接下载不落盘服务器数据目录，避免遗留未加密副本。
+                (default_name.clone(), default_name)
+            };
             Ok(json!({
-                "path": out.to_string_lossy(),
-                "message": format!("已导出同步包：{}（账号 {}，文件夹 {}，通行密钥 {}）", out.display(), visible_accounts(&v.payload()), visible_folders(&v.payload()), visible_passkeys(&v.payload())),
-                "downloadName": out.file_name().and_then(|name| name.to_str()).unwrap_or("pass-sync-bundle.json"),
+                "path": display_path,
+                "message": format!("已导出同步包：{}（账号 {}，文件夹 {}，通行密钥 {}）", display_path, visible_accounts(&v.payload()), visible_folders(&v.payload()), visible_passkeys(&v.payload())),
+                "downloadName": download_name,
                 "downloadMime": "application/json",
                 "downloadBase64": STANDARD.encode(bytes)
             }))
@@ -4591,32 +5063,83 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
                     .collect::<Vec<_>>();
                 build_csv(&headers, &rows)
             };
-            let path: Option<String> = arg(&args, "path").unwrap_or(None);
-            let out = safe_export_target(&v.dir, path.as_deref(), &format!("pass-export-{}.csv", now_ms()))?;
-            fs::write(&out, &csv).map_err(|e| format!("写入 CSV 失败：{e}"))?;
-            let download_name = out
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("pass-export.csv");
+            let requested_path: Option<String> = arg(&args, "path").unwrap_or(None);
+            let explicit_path = requested_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let default_name = format!("pass-export-{}.csv", now_ms());
+            let (display_path, download_name) = if let Some(target_arg) = explicit_path {
+                let out = safe_export_target(&v.dir, Some(target_arg), &default_name)?;
+                let parent = out.parent().ok_or("导出路径缺少父目录")?;
+                let file_name = out
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or("导出文件名无效")?;
+                write_private_atomic(parent, file_name, csv.as_bytes())?;
+                (out.to_string_lossy().to_string(), file_name.to_string())
+            } else {
+                // 浏览器 CSV 下载不向服务器数据目录落盘明文密码。
+                (default_name.clone(), default_name)
+            };
             if command == "export_csv" {
                 Ok(
-                    json!({"csvPath":out.to_string_lossy(), "path":out.to_string_lossy(), "downloadName":download_name, "downloadMime":"text/csv;charset=utf-8", "downloadBase64":STANDARD.encode(csv)}),
+                    json!({"csvPath":display_path, "path":display_path, "downloadName":download_name, "downloadMime":"text/csv;charset=utf-8", "downloadBase64":STANDARD.encode(csv)}),
                 )
             } else {
                 Ok(
-                    json!({"path":out.to_string_lossy(),"message":format!("已导出 CSV：{}",out.display()),"downloadName":download_name,"downloadMime":"text/csv;charset=utf-8","downloadBase64":STANDARD.encode(csv)}),
+                    json!({"path":display_path,"message":format!("已导出 CSV：{display_path}"),"downloadName":download_name,"downloadMime":"text/csv;charset=utf-8","downloadBase64":STANDARD.encode(csv)}),
                 )
             }
         }
         "import_browser_csv_text" => {
             let content: String = arg(&args, "content")?;
-            let imported = imported_accounts_from_csv(&content)?;
+            let mut imported = imported_accounts_from_csv(&content)?;
             if imported.is_empty() {
                 return Err("CSV 中没有可导入的账号".into());
             }
+            let now = now_ms();
+            let device = v.data.device_name.clone();
+            for account in &mut imported {
+                if account.folder_ids.is_empty() {
+                    account.folder_ids.push(FIXED_FOLDER_ID.into());
+                    account.folder_id = Some(FIXED_FOLDER_ID.into());
+                    mark_folder_membership(account, FIXED_FOLDER_ID, false, now, &device);
+                }
+            }
+            let existing_keys: BTreeSet<String> = v
+                .data
+                .accounts
+                .iter()
+                .map(|a| account_key(a).to_ascii_lowercase())
+                .collect();
             let before = v.data.accounts.len();
             v.begin("导入浏览器 CSV 前自动备份");
             v.data.accounts = merge_imported_accounts(&v.data.accounts, &imported);
+            let mut newly_added_ids = Vec::new();
+            for account in &v.data.accounts {
+                if !account.is_deleted && !account.is_permanently_deleted {
+                    let key = account_key(account);
+                    if !existing_keys.contains(&key.to_ascii_lowercase()) {
+                        newly_added_ids.push(key);
+                    }
+                }
+            }
+            for added_id in newly_added_ids.iter().rev() {
+                move_account_to_order_top(&mut v.data.all_regular_account_ids, added_id);
+                move_account_to_folder_top(
+                    &mut v.data.folders,
+                    FIXED_FOLDER_ID,
+                    added_id,
+                    now,
+                    &device,
+                );
+            }
+            if !newly_added_ids.is_empty() {
+                v.data.all_regular_order_updated_at_ms = now;
+                v.data.all_regular_order_updated_device_name = device.clone();
+            }
+            normalize_order_state(&mut v.data);
             v.save()?;
             Ok(json!({
                 "imported": imported.len(),
@@ -4637,6 +5160,7 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             let mut created = 0;
             let mut updated = 0;
             let mut skipped = 0;
+            let mut created_ids = Vec::new();
             let now = now_ms();
             let device = v.data.device_name.clone();
             for entry in entries {
@@ -4668,7 +5192,7 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
                 let id = Uuid::new_v4().to_string();
                 let mut account = PasswordAccount {
                     record_id: Some(id.clone()),
-                    id: Some(id),
+                    id: Some(id.clone()),
                     account_id: format!("{site}-{now}-{}", entry.username),
                     canonical_site: site.clone(),
                     username_at_create: entry.username.clone(),
@@ -4685,9 +5209,26 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
                 };
                 account.folder_ids.push(FIXED_FOLDER_ID.into());
                 account.folder_id = Some(FIXED_FOLDER_ID.into());
+                mark_folder_membership(&mut account, FIXED_FOLDER_ID, false, now, &device);
                 v.data.accounts.push(account);
+                created_ids.push(id);
                 created += 1;
             }
+            for added_id in created_ids.iter().rev() {
+                move_account_to_order_top(&mut v.data.all_regular_account_ids, added_id);
+                move_account_to_folder_top(
+                    &mut v.data.folders,
+                    FIXED_FOLDER_ID,
+                    added_id,
+                    now,
+                    &device,
+                );
+            }
+            if !created_ids.is_empty() {
+                v.data.all_regular_order_updated_at_ms = now;
+                v.data.all_regular_order_updated_device_name = device;
+            }
+            normalize_order_state(&mut v.data);
             v.save()?;
             Ok(serde_json::to_value(TotpImportResult {
                 created,
@@ -4822,6 +5363,26 @@ fn validate_startup_security(
     Ok(())
 }
 
+fn check_unlock_epoch(vault: &Vault, expected_epoch: u64) -> Result<(), String> {
+    if vault.state_epoch != expected_epoch {
+        return Err("LOCAL_CHANGED: 解锁期间保险库或锁状态已变化，请重新输入当前主密码".into());
+    }
+    Ok(())
+}
+
+fn finish_verified_unlock(
+    vault: &mut Vault,
+    expected_epoch: u64,
+    key: Zeroizing<[u8; 32]>,
+) -> Result<Value, String> {
+    // 只把耗时派生放到锁外；核对代次、读盘及应用状态必须在同一全局锁内。
+    check_unlock_epoch(vault, expected_epoch)?;
+    let data = load_data(&vault.dir, &key)?;
+    let history_index = load_history_index(&vault.dir, &key, &data)?;
+    vault.apply_unlocked_state(key, data, history_index)?;
+    Ok(vault.lock_public_state())
+}
+
 async fn invoke(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4836,8 +5397,61 @@ async fn invoke(
             .into_response();
     }
     let vault = state.vault.clone();
+    let throttle = state.unlock_throttle.clone();
+    let unlock_gate = state.unlock_gate.clone();
     let command_for_worker = command.clone();
     let result = tokio::task::spawn_blocking(move || {
+        if command_for_worker == "lock_unlock" {
+            let _unlock_guard = unlock_gate.lock().map_err(|_| "解锁请求队列异常".to_string())?;
+            throttle.check_allowed(now_ms())?;
+            let password: String = arg(&args, "password")?;
+            let (epoch, wrapper_opt, legacy_lock_opt) = {
+                let mut live = vault
+                    .lock()
+                    .map_err(|_| "Web vault 锁定失败".to_string())?;
+                live.maybe_lock();
+                (
+                    live.state_epoch,
+                    live.key_wrapper.clone(),
+                    if live.key_wrapper.is_none() {
+                        Some(live.data.lock.clone())
+                    } else {
+                        None
+                    },
+                )
+            };
+            // PBKDF2 31 万次迭代在释放 Vault 全局锁后执行，避免阻塞其他只读请求。
+            if let Some(wrapper) = wrapper_opt {
+                let unwrapped = match unwrap_vault_key(&password, &wrapper) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        throttle.record_failure(now_ms());
+                        return Err(error);
+                    }
+                };
+                let mut live = vault
+                    .lock()
+                    .map_err(|_| "Web vault 锁定失败".to_string())?;
+                let result = finish_verified_unlock(&mut live, epoch, unwrapped)?;
+                throttle.record_success();
+                return Ok(result);
+            }
+            if let Some(legacy_lock) = legacy_lock_opt {
+                if let Err(error) = verify_web_lock_password(&legacy_lock, &password) {
+                    throttle.record_failure(now_ms());
+                    return Err(error);
+                }
+                let mut live = vault
+                    .lock()
+                    .map_err(|_| "Web vault 锁定失败".to_string())?;
+                check_unlock_epoch(&live, epoch)?;
+                live.protect_key(&password)?;
+                live.locked = false;
+                live.touch();
+                throttle.record_success();
+                return Ok(live.lock_public_state());
+            }
+        }
         let network_command = matches!(
             command_for_worker.as_str(),
             "sync_preview"
@@ -4848,34 +5462,43 @@ async fn invoke(
                 | "restore_server_version"
         );
         if network_command {
+            let mutates_vault = matches!(
+                command_for_worker.as_str(),
+                "sync_now" | "sync_now_mode" | "sync_webdav_now_mode" | "restore_server_version"
+            );
             let (mut worker, original_data) = {
                 let mut live = vault
                     .lock()
                     .map_err(|_| "Web vault 锁定失败".to_string())?;
                 live.maybe_lock();
-                let original_data = serde_json::to_vec(&live.data).map_err(|e| e.to_string())?;
+                let original_data = if mutates_vault {
+                    Some(serde_json::to_vec(&live.data).map_err(|e| e.to_string())?)
+                } else {
+                    None
+                };
                 let mut worker = live.clone();
                 worker.persist_enabled = false;
                 worker.defer_persist = true;
+                worker.staged_history.clear();
                 (worker, original_data)
             };
             let result = do_command(&mut worker, &command_for_worker, args)?;
-            let mutates_vault = matches!(
-                command_for_worker.as_str(),
-                "sync_now" | "sync_now_mode" | "sync_webdav_now_mode" | "restore_server_version"
-            );
             if mutates_vault {
                 let mut live = vault
                     .lock()
                     .map_err(|_| "Web vault 锁定失败".to_string())?;
                 let current_data = serde_json::to_vec(&live.data).map_err(|e| e.to_string())?;
-                if current_data != original_data {
+                if Some(current_data) != original_data {
                     return Err("联网期间本地数据已变化，已保留本地修改，请重新同步".into());
                 }
                 let previous = live.data.clone();
+                let previous_history_index = live.history_index.clone();
                 live.data = worker.data;
+                live.staged_history = worker.staged_history;
                 if let Err(error) = live.save() {
                     live.data = previous;
+                    live.history_index = previous_history_index;
+                    live.staged_history.clear();
                     return Err(format!(
                         "联网同步结果未能写入本地，已保留同步前本地数据；若远端已更新请重新同步：{error}"
                     ));
@@ -4958,8 +5581,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         static_dir.display()
     );
     let instance_guard = Arc::new(acquire_instance_guard(&data_dir)?);
+    let auth_enabled = !token.trim().is_empty();
+    let security_config = HttpSecurityConfig::from_env(auth_enabled);
+    let max_body_bytes = max_body_bytes_from_env();
     let state = AppState {
         vault: Arc::new(Mutex::new(Vault::open(data_dir)?)),
+        unlock_throttle: Arc::new(UnlockThrottle::new()),
+        unlock_gate: Arc::new(Mutex::new(())),
         auth_token: token,
         static_dir,
         _instance_guard: instance_guard,
@@ -4969,6 +5597,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/invoke/:command", post(invoke))
         .fallback(any(static_file))
         .with_state(state)
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(middleware::from_fn_with_state(
+            security_config,
+            security_middleware,
+        ))
         .layer(TraceLayer::new_for_http());
     let listener = TcpListener::bind(format!("{host}:{port}")).await?;
     // 启动即打印版本，便于从容器日志确认线上实际运行的版本。
@@ -5384,7 +6017,7 @@ mod tests {
         let lock_key = derive_web_lock_key(new_password, &salt, LOCK_PBKDF2_ITERS);
         vault.data.lock.salt_b64 = STANDARD.encode(salt);
         vault.data.lock.verifier_b64 = STANDARD.encode(Sha256::digest(lock_key));
-        let vault_key = vault.key.unwrap();
+        let vault_key = vault.key.clone().unwrap();
         let wrapper = wrap_vault_key(new_password, &vault_key).unwrap();
         prepare_lock_transaction(&dir, &vault_key, &vault.data, Some(&wrapper)).unwrap();
         fs::rename(dir.join(LOCK_TRANSACTION_VAULT_FILE), dir.join(VAULT_FILE)).unwrap();
@@ -5406,7 +6039,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pass-web-lock-corrupt-{}", Uuid::new_v4()));
         let mut vault = Vault::open(dir.clone()).unwrap();
         vault.data.device_name = "new-state".into();
-        let vault_key = vault.key.unwrap();
+        let vault_key = vault.key.clone().unwrap();
         prepare_lock_transaction(&dir, &vault_key, &vault.data, None).unwrap();
         fs::remove_file(dir.join(LOCK_TRANSACTION_VAULT_FILE)).unwrap();
 
@@ -5678,6 +6311,586 @@ mod tests {
             fs::remove_dir_all(dir).unwrap();
             fs::remove_dir_all(restored_dir).unwrap();
         }
+    }
+
+    #[test]
+    fn browser_exports_leave_no_plaintext_files_in_data_dir() {
+        let dir = std::env::temp_dir().join(format!("pass-web-export-clean-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        run_local_command(
+            &mut vault,
+            "create_account",
+            json!({"input": {"sites": ["export-secret.invalid"], "username": "alice", "password": "do-not-write-to-disk"}}),
+        )
+        .unwrap();
+
+        for (cmd, args) in [
+            ("export_csv", json!({})),
+            ("export_csv_to_path", json!({"path": null})),
+            (
+                "export_browser_csv_cmd",
+                json!({"format": "chrome", "path": null}),
+            ),
+            ("export_sync_bundle", json!({"path": null})),
+        ] {
+            let result = run_local_command(&mut vault, cmd, args).unwrap();
+            let b64 = result["downloadBase64"].as_str().unwrap();
+            let decoded = String::from_utf8(STANDARD.decode(b64).unwrap()).unwrap();
+            assert!(
+                decoded.contains("do-not-write-to-disk"),
+                "{cmd} 下载载荷应包含数据"
+            );
+        }
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            !entries
+                .iter()
+                .any(|name| name.ends_with(".csv") || name.starts_with("pass-sync-bundle-")),
+            "浏览器导出不应在服务端数据目录残留明文文件：{entries:?}"
+        );
+        drop(vault);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lock_now_and_idle_timeout_clear_memory_and_preserve_policy() {
+        let dir = std::env::temp_dir().join(format!("pass-web-lock-clear-{}", Uuid::new_v4()));
+        let password = "  memory-wipe-master  ";
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        run_local_command(
+            &mut vault,
+            "create_account",
+            json!({"input": {"sites": ["secret.invalid"], "username": "bob", "password": "live-secret"}}),
+        )
+        .unwrap();
+        run_local_command(
+            &mut vault,
+            "lock_enable",
+            json!({
+                "password": password,
+                "confirm": password,
+                "lockPolicy": "idleTimeout",
+                "idleLockMinutes": 7,
+                "backgroundLockDelaySeconds": 45
+            }),
+        )
+        .unwrap();
+
+        let state = run_local_command(&mut vault, "lock_now", json!({})).unwrap();
+        assert_eq!(state["locked"], true);
+        assert_eq!(state["lockPolicy"], "idleTimeout");
+        assert_eq!(state["idleLockMinutes"], 7);
+        assert!(vault.key.is_none(), "锁定后必须清除内存中的数据密钥");
+        assert!(
+            vault.data.accounts.is_empty(),
+            "锁定后必须清除内存中的明文账号"
+        );
+        assert!(
+            vault.history_index.undo.is_empty(),
+            "锁定后必须清除内存中的历史索引"
+        );
+
+        run_local_command(&mut vault, "lock_unlock", json!({"password": password})).unwrap();
+        assert_eq!(vault.data.accounts.len(), 1);
+        assert_eq!(vault.history_index.undo.len(), 1);
+
+        // 模拟空闲超时超过 7 分钟，再次检查状态必须触发自动锁定并清内存。
+        vault.last_activity_ms = now_ms() - 8 * 60_000;
+        let idle_state = run_local_command(&mut vault, "get_lock_state", json!({})).unwrap();
+        assert_eq!(idle_state["locked"], true);
+        assert_eq!(idle_state["idleLockMinutes"], 7);
+        assert!(vault.key.is_none());
+        assert!(vault.data.accounts.is_empty());
+
+        drop(vault);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn separated_history_store_caps_files_and_supports_undo_redo_snapshot_and_migration() {
+        let dir = std::env::temp_dir().join(format!("pass-web-history-sep-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        let created = run_local_command(
+            &mut vault,
+            "create_account",
+            json!({"input": {"sites": ["hist.invalid"], "username": "u0", "note": "n0"}}),
+        )
+        .unwrap();
+        let id = created["recordId"].as_str().unwrap().to_string();
+        for idx in 1..=105 {
+            run_local_command(
+                &mut vault,
+                "update_account",
+                json!({"id": id, "input": {"sites": ["hist.invalid"], "username": "u0", "note": format!("n{idx}")}}),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            vault.history_index.undo.len(),
+            history_store::MAX_UNDO_ENTRIES
+        );
+        assert_eq!(
+            vault.history_index.snapshots.len(),
+            history_store::MAX_SNAPSHOT_ENTRIES
+        );
+        assert!(vault.data.undo.is_empty(), "主库不再内嵌 undo");
+        assert!(vault.data.snapshots.is_empty(), "主库不再内嵌 snapshots");
+        let history_files = fs::read_dir(dir.join(history_store::HISTORY_DIR_NAME))
+            .unwrap()
+            .count();
+        assert!(
+            history_files <= history_store::MAX_UNDO_ENTRIES + history_store::MAX_SNAPSHOT_ENTRIES,
+            "淘汰的旧历史文件应已被回收：{history_files}"
+        );
+
+        // 撤销、重做、快照恢复均走分条加密历史
+        run_local_command(&mut vault, "undo_last_operation", json!({})).unwrap();
+        assert_eq!(vault.data.accounts[0].note, "n104");
+        run_local_command(&mut vault, "redo_last_operation", json!({})).unwrap();
+        assert_eq!(vault.data.accounts[0].note, "n105");
+        let snaps = run_local_command(&mut vault, "list_local_snapshots", json!({})).unwrap();
+        let oldest_snap = snaps.as_array().unwrap().last().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run_local_command(
+            &mut vault,
+            "restore_local_snapshot",
+            json!({"snapshotId": oldest_snap}),
+        )
+        .unwrap();
+        assert_ne!(vault.data.accounts[0].note, "n105");
+
+        // 兼容旧版单文件内嵌 undo/snapshots 的自动迁移
+        let legacy_dir =
+            std::env::temp_dir().join(format!("pass-web-legacy-hist-{}", Uuid::new_v4()));
+        let mut legacy = Vault::open(legacy_dir.clone()).unwrap();
+        let key = legacy.key.clone().unwrap();
+        legacy.data.undo.push(HistoryItem {
+            id: "legacy-u1".into(),
+            title: "旧撤销".into(),
+            created_at_ms: 100,
+            payload: legacy.payload(),
+        });
+        legacy.data.snapshots.push(LocalSnapshot {
+            id: "legacy-s1".into(),
+            created_at_ms: 200,
+            reason: "旧快照".into(),
+            payload: legacy.payload(),
+        });
+        legacy.data.history_index = None;
+        save_data(&legacy_dir, &key, &legacy.data).unwrap();
+        drop(legacy);
+        let migrated = Vault::open(legacy_dir.clone()).unwrap();
+        assert!(migrated.data.undo.is_empty());
+        assert!(migrated.data.snapshots.is_empty());
+        assert_eq!(migrated.history_index.undo.len(), 1);
+        assert_eq!(migrated.history_index.snapshots.len(), 1);
+
+        drop(vault);
+        drop(migrated);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(legacy_dir).unwrap();
+    }
+
+    #[test]
+    fn failed_business_write_preserves_redo_payload_and_disk_index() {
+        let dir = std::env::temp_dir().join(format!("pass-web-failed-redo-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        let created = run_local_command(
+            &mut vault,
+            "create_account",
+            json!({"input":{"sites":["synthetic.invalid"],"note":"before"}}),
+        )
+        .unwrap();
+        run_local_command(&mut vault, "update_account",
+            json!({"id":created["recordId"],"input":{"sites":["synthetic.invalid"],"note":"after"}})).unwrap();
+        run_local_command(&mut vault, "undo_last_operation", json!({})).unwrap();
+        let index = vault.history_index.clone();
+        let original = fs::read(dir.join(VAULT_FILE)).unwrap();
+        // 模拟其他事务未恢复导致主库保存失败，不能提前发布历史或删除重做文件。
+        fs::write(dir.join(LOCK_TRANSACTION_FILE), b"{}").unwrap();
+        assert!(
+            run_local_command(&mut vault, "create_folder", json!({"name":"must-fail"})).is_err()
+        );
+        assert_eq!(vault.history_index, index);
+        assert_eq!(fs::read(dir.join(VAULT_FILE)).unwrap(), original);
+        fs::remove_file(dir.join(LOCK_TRANSACTION_FILE)).unwrap();
+        drop(vault);
+        let mut reopened = Vault::open(dir.clone()).unwrap();
+        assert_eq!(reopened.history_index, index);
+        run_local_command(&mut reopened, "redo_last_operation", json!({})).unwrap();
+        assert_eq!(reopened.data.accounts[0].note, "after");
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_undo_and_redo_leave_memory_and_disk_identical() {
+        for command in ["undo_last_operation", "redo_last_operation"] {
+            let dir =
+                std::env::temp_dir().join(format!("pass-web-failed-history-{}", Uuid::new_v4()));
+            let mut vault = Vault::open(dir.clone()).unwrap();
+            let created = run_local_command(
+                &mut vault,
+                "create_account",
+                json!({"input":{"sites":["synthetic.invalid"],"note":"before"}}),
+            )
+            .unwrap();
+            run_local_command(&mut vault, "update_account",
+                json!({"id":created["recordId"],"input":{"sites":["synthetic.invalid"],"note":"after"}})).unwrap();
+            if command == "redo_last_operation" {
+                run_local_command(&mut vault, "undo_last_operation", json!({})).unwrap();
+            }
+            let previous_data = serde_json::to_value(&vault.data).unwrap();
+            let previous_index = vault.history_index.clone();
+            let original_path = dir.join("original-vault.enc");
+            fs::rename(dir.join(VAULT_FILE), &original_path).unwrap();
+            fs::create_dir(dir.join(VAULT_FILE)).unwrap();
+            assert!(run_local_command(&mut vault, command, json!({})).is_err());
+            assert_eq!(serde_json::to_value(&vault.data).unwrap(), previous_data);
+            assert_eq!(vault.history_index, previous_index);
+            fs::remove_dir(dir.join(VAULT_FILE)).unwrap();
+            fs::rename(original_path, dir.join(VAULT_FILE)).unwrap();
+            drop(vault);
+            let mut reopened = Vault::open(dir.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&reopened.data).unwrap(), previous_data);
+            assert_eq!(reopened.history_index, previous_index);
+            run_local_command(&mut reopened, command, json!({})).unwrap();
+            drop(reopened);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn external_history_index_migrates_with_backup_and_has_one_commit_point() {
+        let dir = std::env::temp_dir().join(format!("pass-web-index-migrate-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        run_local_command(&mut vault, "create_folder", json!({"name":"retained"})).unwrap();
+        let key = vault.key.clone().unwrap();
+        let original_index = vault.history_index.clone();
+        history_store::save_index(&dir, &key, &original_index).unwrap();
+        vault.data.history_index = None;
+        save_data(&dir, &key, &vault.data).unwrap();
+        let legacy_bytes = fs::read(dir.join(VAULT_FILE)).unwrap();
+        let backup_dir = dir.join(format!(
+            "history-migration-backup-{}",
+            &sha256_hex(&legacy_bytes)[..16]
+        ));
+        drop(vault);
+        let reopened = Vault::open(dir.clone()).unwrap();
+        assert_eq!(reopened.history_index, original_index);
+        assert!(reopened.data.history_index.is_some());
+        assert_eq!(fs::read(backup_dir.join(VAULT_FILE)).unwrap(), legacy_bytes);
+        assert_eq!(fs::read(backup_dir.join(KEY_FILE)).unwrap(), key.as_slice());
+        assert!(backup_dir.join("history").is_dir());
+        drop(reopened);
+        // 迁移后的旧独立索引无论缺失还是损坏，都不能覆盖主库中的真实索引。
+        fs::write(dir.join(history_store::HISTORY_INDEX_FILE), b"obsolete").unwrap();
+        let mut reopened = Vault::open(dir.clone()).unwrap();
+        assert_eq!(reopened.history_index, original_index);
+        run_local_command(&mut reopened, "undo_last_operation", json!({})).unwrap();
+        run_local_command(
+            &mut reopened,
+            "lock_enable",
+            json!({"password":"backup-master","confirm":"backup-master"}),
+        )
+        .unwrap();
+        assert!(
+            !backup_dir.join(KEY_FILE).exists(),
+            "启用保护后旧迁移备份也不能保留裸密钥"
+        );
+        let wrapper = read_key_wrapper(&backup_dir).unwrap().unwrap();
+        assert!(unwrap_vault_key("wrong-master", &wrapper).is_err());
+        let backup_key = unwrap_vault_key("backup-master", &wrapper).unwrap();
+        assert!(load_data(&backup_dir, &backup_key).is_ok());
+        let restore_dir =
+            std::env::temp_dir().join(format!("pass-web-restored-{}", Uuid::new_v4()));
+        fs::create_dir(&restore_dir).unwrap();
+        for entry in fs::read_dir(&backup_dir).unwrap() {
+            let entry = entry.unwrap();
+            let target = restore_dir.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                fs::create_dir(&target).unwrap();
+                for item in fs::read_dir(entry.path()).unwrap() {
+                    let item = item.unwrap();
+                    fs::copy(item.path(), target.join(item.file_name())).unwrap();
+                }
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+        let mut restored_backup = Vault::open(restore_dir.clone()).unwrap();
+        run_local_command(
+            &mut restored_backup,
+            "lock_unlock",
+            json!({"password":"backup-master"}),
+        )
+        .unwrap();
+        run_local_command(&mut restored_backup, "lock_change_password",
+            json!({"oldPassword":"backup-master","newPassword":"restored-master","confirm":"restored-master"})).unwrap();
+        assert!(restored_backup.data.lock.enabled);
+        drop(restored_backup);
+        fs::remove_dir_all(restore_dir).unwrap();
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn late_verified_unlock_cannot_overwrite_password_change_save_or_relock() {
+        let dir = std::env::temp_dir().join(format!("pass-web-unlock-cas-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        run_local_command(
+            &mut vault,
+            "lock_enable",
+            json!({"password":"old-master","confirm":"old-master"}),
+        )
+        .unwrap();
+        let captured_epoch = vault.state_epoch;
+        let verified_key =
+            unwrap_vault_key("old-master", vault.key_wrapper.as_ref().unwrap()).unwrap();
+        run_local_command(
+            &mut vault,
+            "lock_change_password",
+            json!({"oldPassword":"old-master","newPassword":"new-master","confirm":"new-master"}),
+        )
+        .unwrap();
+        assert!(
+            finish_verified_unlock(&mut vault, captured_epoch, verified_key.clone())
+                .unwrap_err()
+                .contains("LOCAL_CHANGED")
+        );
+        run_local_command(&mut vault, "lock_change_password",
+            json!({"oldPassword":"new-master","newPassword":"third-master","confirm":"third-master"})).unwrap();
+        let captured_epoch = vault.state_epoch;
+        run_local_command(&mut vault, "create_folder", json!({"name":"latest"})).unwrap();
+        assert!(finish_verified_unlock(&mut vault, captured_epoch, verified_key.clone()).is_err());
+        assert!(vault
+            .data
+            .folders
+            .iter()
+            .any(|folder| folder.name == "latest"));
+        let captured_epoch = vault.state_epoch;
+        run_local_command(&mut vault, "lock_now", json!({})).unwrap();
+        assert!(finish_verified_unlock(&mut vault, captured_epoch, verified_key).is_err());
+        assert!(vault.key.is_none());
+        assert!(vault.data.accounts.is_empty());
+        drop(vault);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_write_after_idle_timeout_does_not_resurrect_secrets() {
+        let dir = std::env::temp_dir().join(format!("pass-web-idle-failure-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        run_local_command(&mut vault, "lock_enable",
+            json!({"password":"idle-master","confirm":"idle-master","lockPolicy":"idleTimeout","idleLockMinutes":1})).unwrap();
+        vault.last_activity_ms = now_ms() - 120_000;
+        assert!(
+            run_local_command(&mut vault, "create_folder", json!({"name":"forbidden"})).is_err()
+        );
+        assert!(vault.key.is_none());
+        assert!(vault.locked);
+        drop(vault);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn all_business_mutations_enforce_expected_revision() {
+        let dir = std::env::temp_dir().join(format!("pass-web-cas-all-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        let created = run_local_command(
+            &mut vault,
+            "create_account",
+            json!({"input": {"sites": ["cas.invalid"], "username": "u1"}}),
+        )
+        .unwrap();
+        let id = created["recordId"].as_str().unwrap().to_string();
+        let folder =
+            run_local_command(&mut vault, "create_folder", json!({"name": "Work"})).unwrap();
+        let folder_id = folder["id"].as_str().unwrap().to_string();
+        let stale_rev = vault.data.business_revision - 1;
+
+        for (cmd, args) in [
+            (
+                "soft_delete_account",
+                json!({"id": id, "expectedRevision": stale_rev}),
+            ),
+            (
+                "soft_delete_accounts",
+                json!({"accountIds": [id], "expectedRevision": stale_rev}),
+            ),
+            (
+                "set_accounts_folders",
+                json!({"accountIds": [id], "folderIds": [folder_id], "expectedRevision": stale_rev}),
+            ),
+            (
+                "set_accounts_pinned",
+                json!({"accountIds": [id], "pinned": true, "expectedRevision": stale_rev}),
+            ),
+            (
+                "toggle_account_pin",
+                json!({"id": id, "expectedRevision": stale_rev}),
+            ),
+            (
+                "rename_folder",
+                json!({"id": folder_id, "name": "Renamed", "expectedRevision": stale_rev}),
+            ),
+            (
+                "delete_folder",
+                json!({"id": folder_id, "expectedRevision": stale_rev}),
+            ),
+            (
+                "reorder_accounts",
+                json!({"orderedIds": [id], "scopeId": "all", "expectedRevision": stale_rev}),
+            ),
+            (
+                "reorder_folders",
+                json!({"orderedIds": [FIXED_FOLDER_ID, folder_id], "expectedRevision": stale_rev}),
+            ),
+            (
+                "undo_last_operation",
+                json!({"expectedRevision": stale_rev}),
+            ),
+            (
+                "import_browser_csv_text",
+                json!({"content": "url,username,password\nhttps://a.invalid,u,p\n", "expectedRevision": stale_rev}),
+            ),
+            (
+                "import_google_authenticator_totp",
+                json!({"entries": [{"site":"ga.invalid","username":"u","secret":"JBSWY3DPEHPK3PXP"}], "expectedRevision": stale_rev}),
+            ),
+        ] {
+            let err = run_local_command(&mut vault, cmd, args)
+                .expect_err(&format!("{cmd} 必须拒绝过期 expectedRevision"));
+            assert!(
+                err.contains("LOCAL_CHANGED"),
+                "{cmd} 错误应为 LOCAL_CHANGED，实际：{err}"
+            );
+        }
+        drop(vault);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn csv_and_totp_imports_populate_membership_and_normalized_order() {
+        let dir = std::env::temp_dir().join(format!("pass-web-import-norm-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        run_local_command(
+            &mut vault,
+            "import_browser_csv_text",
+            json!({"content": "url,username,password\nhttps://csv-norm.invalid,alice,pass1\n"}),
+        )
+        .unwrap();
+        let csv_acc = vault
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.canonical_site == "csv-norm.invalid")
+            .unwrap();
+        let csv_id = account_key(csv_acc);
+        assert!(csv_acc.folder_ids.iter().any(|f| f == FIXED_FOLDER_ID));
+        assert!(csv_acc
+            .folder_membership_states
+            .contains_key(&FIXED_FOLDER_ID.to_ascii_lowercase()));
+        assert!(vault
+            .data
+            .all_regular_account_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&csv_id)));
+
+        run_local_command(
+            &mut vault,
+            "import_google_authenticator_totp",
+            json!({"entries": [{"site": "totp-norm.invalid", "username": "bob", "secret": "JBSWY3DPEHPK3PXP"}]}),
+        )
+        .unwrap();
+        let totp_acc = vault
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.canonical_site == "totp-norm.invalid")
+            .unwrap();
+        let totp_id = account_key(totp_acc);
+        assert!(totp_acc
+            .folder_membership_states
+            .contains_key(&FIXED_FOLDER_ID.to_ascii_lowercase()));
+        assert_eq!(
+            vault
+                .data
+                .all_regular_account_ids
+                .first()
+                .map(String::as_str),
+            Some(totp_id.to_ascii_lowercase().as_str())
+        );
+        let fixed_folder = vault
+            .data
+            .folders
+            .iter()
+            .find(|f| f.id == FIXED_FOLDER_ID)
+            .unwrap();
+        assert_eq!(
+            fixed_folder.regular_account_ids.first().map(String::as_str),
+            Some(totp_id.to_ascii_lowercase().as_str())
+        );
+
+        drop(vault);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "手动运行满历史（100次编辑+20快照）压力基线"]
+    fn synthetic_vault_full_history_100_edits_baseline() {
+        let dir = std::env::temp_dir().join(format!("pass-web-full-hist-{}", Uuid::new_v4()));
+        let mut vault = Vault::open(dir.clone()).unwrap();
+        let count = 1_000usize;
+        vault.data.accounts = (0..count)
+            .map(|index| PasswordAccount {
+                record_id: Some(format!("synthetic-{index}")),
+                account_id: format!("account-{index}"),
+                sites: vec![format!("site-{index}.invalid")],
+                username: format!("user-{index}"),
+                password: "synthetic-only-password".into(),
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                password_updated_at_ms: 100,
+                ..Default::default()
+            })
+            .collect();
+        normalize_order_state(&mut vault.data);
+        vault.save().unwrap();
+        let initial_bytes = fs::metadata(dir.join(VAULT_FILE)).unwrap().len();
+        let started = std::time::Instant::now();
+        for index in 0..100 {
+            run_local_command(
+                &mut vault,
+                "update_account",
+                json!({
+                    "id":"synthetic-0", "input":{"sites":["site-0.invalid"],"username":"user-0",
+                    "password":"synthetic-only-password","note":format!("full-hist-{index}")}
+                }),
+            )
+            .unwrap();
+        }
+        let edits_100_ms = started.elapsed().as_millis();
+        let after_bytes = fs::metadata(dir.join(VAULT_FILE)).unwrap().len();
+        assert!(
+            after_bytes < initial_bytes * 2,
+            "分条历史后主库体积不应随 100 次编辑线性暴涨：{initial_bytes} -> {after_bytes}"
+        );
+        let read_started = std::time::Instant::now();
+        for _ in 0..50 {
+            let _ = run_local_command(&mut vault, "get_lock_state", json!({})).unwrap();
+        }
+        let fifty_reads_ms = read_started.elapsed().as_millis();
+        println!("FULL_HISTORY_BASELINE accounts={count} edits_100_ms={edits_100_ms} fifty_reads_ms={fifty_reads_ms} vault_before={initial_bytes} vault_after={after_bytes}");
+        drop(vault);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 
