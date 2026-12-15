@@ -88,7 +88,7 @@ pub(super) fn write_private_atomic(dir: &FsPath, name: &str, bytes: &[u8]) -> Re
     private_dir_result(dir)?;
     let path = dir.join(name);
     // 临时名不重复目标文件名，降低 Windows 深层备份路径触及长度上限的概率。
-    let temp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
+    let temp = dir.join(format!(".pass-{}.tmp", Uuid::new_v4().simple()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -104,12 +104,46 @@ pub(super) fn write_private_atomic(dir: &FsPath, name: &str, bytes: &[u8]) -> Re
         .map_err(|e| format!("持久化 {name} 临时文件失败：{e}"))?;
     drop(file);
     private_file(&temp);
+    #[cfg(test)]
+    if name == VAULT_FILE {
+        crate::history_tests::interrupt("replacing");
+    } else if dir.ends_with(history_store::HISTORY_DIR_NAME) {
+        crate::history_tests::interrupt("history_temp");
+    }
     if let Err(error) = replace_private_file(&temp, &path) {
         let _ = fs::remove_file(&temp);
         return Err(format!("更新 {name} 失败：{error}"));
     }
     private_file(&path);
     sync_dir_durable(dir, " Web vault 目录")
+}
+
+/// 取得实例独占锁并恢复事务后，清理本程序中断时留下的临时文件。保留其他命名的文件。
+pub(super) fn clean_interrupted_writes(dir: &FsPath) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for file in entries.flatten() {
+        let name = file.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(".pass-"))
+            .and_then(|s| s.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        if id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+            && file.file_type().is_ok_and(|ty| ty.is_file())
+        {
+            if let Err(error) = fs::remove_file(file.path()) {
+                eprintln!(
+                    "[Pass v{}] temp_cleanup_deferred: {error}",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]

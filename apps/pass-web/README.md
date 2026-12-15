@@ -53,7 +53,7 @@ PASS_WEB_ALLOWED_ORIGINS=（允许调用 API 的完整来源，逗号分隔）
 
 网页默认检查 Host（主机）与 Origin（来源）、拒绝跨站 API（应用接口）请求，并给页面和接口加安全响应头。主密码错误会触发最长 60 秒的指数退避；解锁计算返回时检查状态代次，避免覆盖期间的改密、锁定或保存。显式允许来源不会代替网页登录或网页访问令牌认证。
 
-历史载荷分条加密保存在 `history/`；轻量索引与主库密文一次原子提交，成功后才回收旧载荷。旧格式首次打开或解锁前，在数据目录创建 `history-migration-backup-*` 备份；之后启用主密码也会保护备份中的裸密钥。备份和恢复需要复制完整数据目录，单独复制主库及密钥只恢复当前业务记录，不包含历史载荷。
+2.4.2 开始，`history/` 每组最多含一个完整恢复点和 19 份加密增量。索引随主库原子提交。`PASS_WEB_HISTORY_MAX_BYTES` 设置历史总字节预算，默认 268,435,456，至少保留最近一次恢复状态。旧独立索引或内嵌载荷迁移前创建 `history-migration-backup-*` 备份。第 1 版主库内索引首次写入增量后升至第 2 版，升级前应停服并另存完整目录。回退前保全新写入，再恢复对应旧程序和备份。[恢复验收](../../docs/20261215-1817-增量历史存储与恢复验收-GPT-6.md)
 
 ## Docker
 
@@ -102,7 +102,7 @@ bash scripts/test_all.sh --docker
 
 当前事实和安全边界见 [`../../docs/current-app-extension-implementation-reference-zh.md`](../../docs/current-app-extension-implementation-reference-zh.md)。
 
-Ubuntu（发行版）可参考 `pass-web.service.example`，Caddy（反向代理）可参考 `Caddyfile.example`。腾讯云当前使用原生 systemd 服务；master 上 Pass Web 相关代码推送会先通过容器生命周期验收，再部署 Linux 二进制和网页文件。每次切换前备份 data/、users.json 与 web.env 并校验压缩包；健康检查失败时恢复旧版本和备份数据。Docker 镜像发布仍由独立手动工作流控制。本次自动化和数据保护细节见[部署记录](../../docs/20261215-0922-腾讯云代码自动部署与数据保全-GPT-6.md)，安装目录和维护命令见[安装记录](../../docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)。
+Ubuntu（发行版）可参考 `pass-web.service.example`，Caddy（反向代理）可参考 `Caddyfile.example`。腾讯云当前使用原生 systemd 服务；仓库自动部署保持关闭，网页程序与静态资源在隔离验收后手动发布。每次切换前备份 data/、users.json 与 web.env 并校验压缩包；健康检查失败时恢复旧版本和备份数据。Docker 镜像发布仍由独立手动工作流控制。本次自动化和数据保护细节见[部署记录](../../docs/20261215-0922-腾讯云代码自动部署与数据保全-GPT-6.md)，安装目录和维护命令见[安装记录](../../docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)。
 
 ## 后续阶段
 

@@ -20,7 +20,7 @@ try {
   proc = spawn(binary, [], { windowsHide: true, stdio: "ignore", env: { ...process.env,
     PASS_WEB_HOST: "127.0.0.1", PASS_WEB_PORT: String(port), PASS_WEB_DATA_DIR: root,
     PASS_WEB_STATIC_DIR: root, PASS_WEB_USERS_FILE: "", PASS_WEB_AUTH_TOKEN: "", PASS_WEB_REQUIRE_AUTH: "0",
-    PASS_WEB_MAX_BODY_BYTES: String(32 * 1024 * 1024) } });
+    PASS_WEB_HISTORY_MAX_BYTES: "", PASS_WEB_MAX_BODY_BYTES: String(32 * 1024 * 1024) } });
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 100; i++) {
     try { if ((await fetch(`${base}/healthz`)).ok) break; } catch {}
@@ -56,6 +56,8 @@ try {
   let historyBytes = 0;
   for (const item of histories) historyBytes += (await fs.stat(path.join(root, "history", item))).size;
   assert.ok(historyBytes <= 256 * 1024 * 1024, "历史载荷总占用应受到默认预算约束");
+  assert.equal(histories.length, 21, "导入前快照及二十条编辑记录均应保留");
+  assert.ok(historyBytes < mainBefore * 1.1, "连续小编辑应复用一个完整大库恢复点");
   assert.ok(mainAfter < mainBefore * 1.1, "主库不应内嵌每条全量历史");
   const overLimit = await rpc("set_device_name", { deviceName: "x".repeat(32 * 1024 * 1024) });
   assert.equal(overLimit.status, 413);

@@ -19,21 +19,23 @@ sys.path.insert(0, str(ROOT / "apps" / "sync_server_ubuntu"))
 from pass_sync_server import AppConfig, PassSyncHTTPServer, SyncRequestHandler
 
 
-class ConcurrentHandler(SyncRequestHandler):
+class IdleAwareHandler(SyncRequestHandler):
     def handle_one_request(self) -> None:
         # 测试客户端可能在前次响应完成后直接关闭长连接。只标记等待下一条请求时的断开。
         previous_completed = getattr(self, "_completed", False)
         self.raw_requestline = None
         try:
             super().handle_one_request()
-        except ConnectionResetError:
+        except (ConnectionResetError, ConnectionAbortedError) as exc:
             if not previous_completed or self.raw_requestline is not None:
                 raise
             self.close_connection = True
-            print("PASS_TEST_CONNECTION_RESET phase=idle_after_response", flush=True)
+            print(f"PASS_TEST_CONNECTION_RESET phase=idle_after_response type={type(exc).__name__}", flush=True)
         else:
             self._completed = True
 
+
+class ConcurrentHandler(IdleAwareHandler):
     def do_GET(self) -> None:
         if self.path == "/v2/sync/state" and self.server.test_fault == "offline":
             self.close_connection = True

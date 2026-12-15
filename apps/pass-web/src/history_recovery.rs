@@ -66,8 +66,10 @@ pub(super) fn load_history_index(
     data: &VaultData,
 ) -> Result<HistoryIndex, String> {
     match &data.history_index {
-        Some(index) if index.version == 1 => Ok(index.clone()),
-        Some(_) => Err("Web 历史索引版本不受支持".into()),
+        Some(index) => {
+            index.validate()?;
+            Ok(index.clone())
+        }
         None => history_store::load_index(dir, key),
     }
 }

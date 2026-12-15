@@ -17,10 +17,10 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "apps/sync_server_ubuntu"))
-from pass_sync_server import AppConfig, PassSyncHTTPServer, SyncRequestHandler
+from test_pass_web_sync_server import AppConfig, PassSyncHTTPServer, IdleAwareHandler
 
 
-class SlowHandler(SyncRequestHandler):
+class SlowHandler(IdleAwareHandler):
     def do_GET(self):
         if self.path == "/v2/sync/state" and self.server.armed:
             self.server.arrived.set()

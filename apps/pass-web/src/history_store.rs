@@ -2,7 +2,7 @@
 //!
 //! 每条历史/快照载荷单独加密存放在 `<data_dir>/history/<payload_id>.enc`，
 //! 轻量索引随主库密文原子提交；旧的独立索引仅作为一次性迁移来源。
-//! 这样单次写入只需加密 1 份快照，常驻内存也不持有 120 份完整历史。
+//! 增量只依赖一个完整恢复点。依赖关系保存在加密主库中，文件名不暴露记录之间的关系。
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -12,7 +12,7 @@ use pass_merge::v2::SyncPayload;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -23,6 +23,7 @@ pub const HISTORY_DIR_NAME: &str = "history";
 pub const MAX_UNDO_ENTRIES: usize = 100;
 pub const MAX_SNAPSHOT_ENTRIES: usize = 20;
 const DEFAULT_HISTORY_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const CHECKPOINT_INTERVAL: u8 = 20;
 
 const HISTORY_INDEX_AAD: &[u8] = b"pass.web.history-index.v1";
 const HISTORY_ENTRY_AAD_PREFIX: &str = "pass.web.history-entry.v1:";
@@ -81,6 +82,11 @@ pub struct HistoryIndex {
     pub redo: Vec<HistoryEntryMeta>,
     #[serde(default)]
     pub snapshots: Vec<SnapshotEntryMeta>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bases: BTreeMap<String, String>,
+    /// 当前写入组的完整恢复点与已写条数。游标自身不保活任何文件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<(String, u8)>,
 }
 
 fn default_index_version() -> u8 {
@@ -94,12 +100,14 @@ impl Default for HistoryIndex {
             undo: Vec::new(),
             redo: Vec::new(),
             snapshots: Vec::new(),
+            bases: BTreeMap::new(),
+            checkpoint: None,
         }
     }
 }
 
 impl HistoryIndex {
-    pub fn live_payload_ids(&self) -> BTreeSet<String> {
+    fn direct_ids(&self) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
         for entry in &self.undo {
             ids.insert(entry.effective_payload_id().to_string());
@@ -111,6 +119,38 @@ impl HistoryIndex {
             ids.insert(entry.effective_payload_id().to_string());
         }
         ids
+    }
+
+    pub fn live_payload_ids(&self) -> BTreeSet<String> {
+        let mut live = self.direct_ids();
+        for (id, base) in &self.bases {
+            if live.contains(id) {
+                live.insert(base.clone());
+            }
+        }
+        live
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.version, 1 | 2) || (self.version == 1 && !self.bases.is_empty()) {
+            return Err("Web 历史索引版本不受支持".into());
+        }
+        let direct = self.direct_ids();
+        for (id, base) in &self.bases {
+            entry_file_name(base)?;
+            if !direct.contains(id) || self.bases.contains_key(base) {
+                return Err("历史增量依赖无效，拒绝回收历史文件".into());
+            }
+        }
+        if let Some((base, count)) = &self.checkpoint {
+            if !(1..=CHECKPOINT_INTERVAL).contains(count)
+                || self.bases.contains_key(base)
+                || !self.live_payload_ids().contains(base)
+            {
+                return Err("历史恢复点游标无效".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -171,9 +211,7 @@ pub fn load_index(data_dir: &Path, key: &[u8; 32]) -> Result<HistoryIndex, Strin
     let plain = decrypt_with_aad(key, HISTORY_INDEX_AAD, &raw)?;
     let index: HistoryIndex =
         serde_json::from_slice(&plain).map_err(|e| format!("解析 Web 历史索引失败：{e}"))?;
-    if index.version != 1 {
-        return Err("Web 历史索引版本不受支持".into());
-    }
+    index.validate()?;
     Ok(index)
 }
 
@@ -197,16 +235,95 @@ pub fn write_payload(
     crate::write_private_atomic(&dir, &file_name, &encrypted)
 }
 
-pub fn read_payload(
+fn read_bytes(
     data_dir: &Path,
     key: &[u8; 32],
     payload_id: &str,
-) -> Result<SyncPayload, String> {
+    aad: &[u8],
+) -> Result<Vec<u8>, String> {
     let file_name = entry_file_name(payload_id)?;
     let path = entry_dir(data_dir).join(file_name);
     let raw = fs::read(&path).map_err(|e| format!("读取 Web 历史快照失败：{e}"))?;
-    let plain = decrypt_with_aad(key, &entry_aad(payload_id), &raw)?;
+    decrypt_with_aad(key, aad, &raw)
+}
+
+fn delta_aad(id: &str, base: &str) -> Vec<u8> {
+    format!("pass.web.history-delta.v1:{id}:{base}").into_bytes()
+}
+
+pub fn read_payload(
+    data_dir: &Path,
+    key: &[u8; 32],
+    index: &HistoryIndex,
+    payload_id: &str,
+) -> Result<SyncPayload, String> {
+    let plain = if let Some(base) = index.bases.get(payload_id) {
+        let patch = read_bytes(data_dir, key, payload_id, &delta_aad(payload_id, base))
+            .map_err(|e| format!("读取历史增量失败：{e}"))?;
+        let original = read_bytes(data_dir, key, base, &entry_aad(base))
+            .map_err(|e| format!("读取历史完整恢复点失败：{e}"))?;
+        crate::history_delta::apply(&original, &patch).ok_or("历史增量区间无效")?
+    } else {
+        read_bytes(data_dir, key, payload_id, &entry_aad(payload_id))?
+    };
     serde_json::from_slice(&plain).map_err(|e| format!("解析 Web 历史快照失败：{e}"))
+}
+
+/// 只在首次成功写入增量时升级索引，旧程序将拒绝加载新版索引，避免误删间接引用。
+pub fn write_history(
+    data_dir: &Path,
+    key: &[u8; 32],
+    index: &mut HistoryIndex,
+    payload: &SyncPayload,
+) -> Result<String, String> {
+    let id = Uuid::new_v4().to_string();
+    let started = std::time::Instant::now();
+    let raw = serde_json::to_vec(payload).map_err(|e| format!("序列化 Web 历史快照失败：{e}"))?;
+    let mut delta = None;
+    if let Some((base, count)) = &index.checkpoint {
+        if *count < CHECKPOINT_INTERVAL {
+            match read_bytes(data_dir, key, base, &entry_aad(base)) {
+                Ok(original) => {
+                    // 库大幅缩小时释放过大的旧基准，避免单个增量长期占用整个预算。
+                    if original.len() <= raw.len() + raw.len() / 2 {
+                        if let Some(patch) = crate::history_delta::encode(&original, &raw) {
+                            if (original.len() + patch.len() + 56) as u64 <= disk_budget() {
+                                delta = Some((base.clone(), count + 1, patch));
+                            }
+                        }
+                    }
+                }
+                Err(error) => eprintln!(
+                    "[Pass v{}] history_checkpoint_unavailable: {error}，改写独立恢复点",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            }
+        }
+    }
+    let (aad, bytes) = match &delta {
+        Some((base, _, patch)) => (delta_aad(&id, base), patch),
+        None => (entry_aad(&id), &raw),
+    };
+    let encrypted = encrypt_with_aad(key, &aad, bytes)?;
+    crate::write_private_atomic(&entry_dir(data_dir), &entry_file_name(&id)?, &encrypted)?;
+    #[cfg(test)]
+    crate::history_tests::interrupt(if delta.is_some() { "delta" } else { "full" });
+    eprintln!(
+        "[Pass v{}] history_staged kind={} full_bytes={} stored_bytes={} elapsed_ms={}",
+        env!("CARGO_PKG_VERSION"),
+        if delta.is_some() { "delta" } else { "full" },
+        raw.len(),
+        encrypted.len(),
+        started.elapsed().as_millis()
+    );
+    if let Some((base, count, _)) = delta {
+        index.version = 2;
+        index.bases.insert(id.clone(), base.clone());
+        index.checkpoint = Some((base, count));
+    } else {
+        index.checkpoint = Some((id.clone(), 1));
+    }
+    Ok(id)
 }
 
 /// 只在主库及内嵌索引成功提交后回收，崩溃留下的未引用文件也能在重启后清理。
@@ -231,27 +348,60 @@ pub fn gc_unreferenced_files(data_dir: &Path, index: &HistoryIndex) {
                     env!("CARGO_PKG_VERSION")
                 );
             }
+            #[cfg(test)]
+            crate::history_tests::interrupt("collecting");
         }
     }
 }
 
-/// 提交前按总字节预算淘汰最旧引用，至少保留最近一次变更的恢复点。
-pub fn enforce_disk_budget(data_dir: &Path, index: &mut HistoryIndex) {
-    let maximum = std::env::var("PASS_WEB_HISTORY_MAX_BYTES")
+fn disk_budget() -> u64 {
+    std::env::var("PASS_WEB_HISTORY_MAX_BYTES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_HISTORY_MAX_BYTES);
+        .unwrap_or(DEFAULT_HISTORY_MAX_BYTES)
+}
+
+/// 共享基准只计一次，按直接引用的数量判断是否只剩最后一个可恢复状态。
+pub fn enforce_disk_budget(data_dir: &Path, index: &mut HistoryIndex) -> Result<(), String> {
+    prune(data_dir, index, disk_budget())
+}
+
+pub(super) fn prune(data_dir: &Path, index: &mut HistoryIndex, maximum: u64) -> Result<(), String> {
+    let mut evicted = 0;
+    let mut sizes = BTreeMap::new();
     loop {
+        let direct = index.direct_ids();
+        index.bases.retain(|id, _| direct.contains(id));
         let live = index.live_payload_ids();
-        let bytes: u64 = live
-            .iter()
-            .filter_map(|id| entry_file_name(id).ok())
-            .filter_map(|name| fs::metadata(entry_dir(data_dir).join(name)).ok())
-            .map(|meta| meta.len())
-            .sum();
-        if bytes <= maximum || live.len() <= 1 {
+        let mut bytes = 0_u64;
+        for id in &live {
+            let name = entry_file_name(id)?;
+            let size = sizes.entry(id.clone()).or_insert_with(|| {
+                match fs::metadata(entry_dir(data_dir).join(name)) {
+                    Ok(meta) => Ok(meta.len()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(e) => Err(format!("无法核算历史文件大小：{e}")),
+                }
+            });
+            bytes = bytes.saturating_add(size.clone()?);
+        }
+        if bytes <= maximum || direct.len() <= 1 {
+            if index
+                .checkpoint
+                .as_ref()
+                .is_some_and(|(id, _)| !live.contains(id))
+            {
+                index.checkpoint = None;
+            }
+            if evicted > 0 || bytes > maximum {
+                eprintln!(
+                    "[Pass v{}] history_budget evicted={evicted} bytes={bytes} maximum={maximum} files={}",
+                    env!("CARGO_PKG_VERSION"),live.len()
+                );
+            }
             break;
         }
+        evicted += 1;
         let oldest = index
             .undo
             .iter()
@@ -278,6 +428,7 @@ pub fn enforce_disk_budget(data_dir: &Path, index: &mut HistoryIndex) {
             .snapshots
             .retain(|entry| entry.effective_payload_id() != oldest);
     }
+    index.validate()
 }
 
 pub fn visible_counts(payload: &SyncPayload) -> (usize, usize, usize) {
@@ -308,8 +459,7 @@ pub fn record_begin(
     created_at_ms: i64,
     payload: &SyncPayload,
 ) -> Result<(), String> {
-    let payload_id = Uuid::new_v4().to_string();
-    write_payload(data_dir, key, &payload_id, payload)?;
+    let payload_id = write_history(data_dir, key, index, payload)?;
 
     index.redo.clear();
 

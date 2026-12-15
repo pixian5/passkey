@@ -8,7 +8,10 @@ mod user_routes;
 use user_routes::*;
 mod static_assets;
 use static_assets::*;
+mod history_delta;
 mod history_store;
+#[cfg(test)]
+mod history_tests;
 mod http_security;
 mod web_auth;
 
@@ -542,6 +545,8 @@ impl Vault {
     fn open(dir: PathBuf) -> Result<Self, String> {
         private_dir_result(&dir)?;
         recover_lock_transaction(&dir)?;
+        clean_interrupted_writes(&dir);
+        clean_interrupted_writes(&dir.join(history_store::HISTORY_DIR_NAME));
         let path = dir.join(VAULT_FILE);
         if let Some(wrapper) = read_key_wrapper(&dir)? {
             if !path.exists() {
@@ -634,11 +639,13 @@ impl Vault {
                 &item.payload,
             )?;
         }
-        history_store::enforce_disk_budget(&self.dir, &mut next_index);
+        history_store::enforce_disk_budget(&self.dir, &mut next_index)?;
         let mut next_data = self.data.clone();
         next_data.business_revision = next_revision;
         next_data.history_index = Some(next_index.clone());
         save_data(&self.dir, key, &next_data)?;
+        #[cfg(test)]
+        history_tests::interrupt("committed");
         // 主库原子替换成功后才能发布新索引、清空暂存和回收旧载荷。
         self.data = next_data;
         self.history_index = next_index;
@@ -715,6 +722,7 @@ impl Vault {
         ensure_fixed_folder(&mut data);
         normalize_order_state(&mut data);
         if migrated || needs_index_commit {
+            history_store::enforce_disk_budget(&self.dir, &mut history_index)?;
             data.history_index = Some(history_index.clone());
             save_data(&self.dir, &key, &data)?;
         }
@@ -1719,7 +1727,7 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
                 .key
                 .as_ref()
                 .ok_or_else(|| "应用已锁定，无法读取本地安全快照".to_string())?;
-            let payload = history_store::read_payload(&v.dir, key, &payload_id)?;
+            let payload = history_store::read_payload(&v.dir, key, &v.history_index, &payload_id)?;
             v.begin("恢复本地安全快照前自动备份");
             v.apply_payload(payload.clone());
             v.save()?;
@@ -1742,7 +1750,7 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             let mut chosen: Option<(HistoryEntryMeta, SyncPayload)> = None;
             while let Some(entry) = v.history_index.undo.pop() {
                 let payload =
-                    history_store::read_payload(&v.dir, &key, entry.effective_payload_id())?;
+                    history_store::read_payload(&v.dir, &key, &v.history_index, entry.effective_payload_id())?;
                 if payload == current {
                     continue;
                 }
@@ -1750,8 +1758,7 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
                 break;
             }
             let (entry, target_payload) = chosen.ok_or("没有可撤销的本地操作")?;
-            let current_payload_id = Uuid::new_v4().to_string();
-            history_store::write_payload(&v.dir, &key, &current_payload_id, &current)?;
+            let current_payload_id = history_store::write_history(&v.dir, &key, &mut v.history_index, &current)?;
             v.history_index.redo.push(HistoryEntryMeta {
                 id: entry.id.clone(),
                 title: entry.title.clone(),
@@ -1770,10 +1777,9 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
                 .ok_or_else(|| "应用已锁定，无法执行重做".to_string())?;
             let entry = v.history_index.redo.pop().ok_or("没有可重做的本地操作")?;
             let target_payload =
-                history_store::read_payload(&v.dir, &key, entry.effective_payload_id())?;
+                history_store::read_payload(&v.dir, &key, &v.history_index, entry.effective_payload_id())?;
             let current = v.payload();
-            let current_payload_id = Uuid::new_v4().to_string();
-            history_store::write_payload(&v.dir, &key, &current_payload_id, &current)?;
+            let current_payload_id = history_store::write_history(&v.dir, &key, &mut v.history_index, &current)?;
             v.history_index.undo.push(HistoryEntryMeta {
                 id: entry.id.clone(),
                 title: entry.title.clone(),
@@ -4268,6 +4274,8 @@ mod tests {
             let restored = Vault::open(restored_dir.clone()).unwrap();
             let restore_ms = started.elapsed().as_millis();
             assert_eq!(restored.payload(), expected);
+            assert_eq!(restored.history_index.bases.len(), 2);
+            assert!(total_bytes < bytes * 3);
             println!("VAULT_BASELINE accounts={count} initial_save_ms={initial_save_ms} merge_ms={merge_ms} three_edits_ms={edits_ms} restore_ms={restore_ms} encrypted_bytes={bytes} total_bytes={total_bytes}");
             drop(restored);
             fs::remove_dir_all(dir).unwrap();
@@ -4957,7 +4965,8 @@ mod tests {
         }
         let fifty_reads_ms = read_started.elapsed().as_millis();
         let total_bytes = directory_bytes(&dir);
-        assert!(total_bytes > after_bytes);
+        assert!(total_bytes > after_bytes && total_bytes < initial_bytes * 7);
+        assert_eq!(vault.history_index.bases.len(), 95);
         println!("FULL_HISTORY_BASELINE total_bytes={total_bytes} accounts={count} edits_100_ms={edits_100_ms} fifty_reads_ms={fifty_reads_ms} vault_before={initial_bytes} vault_after={after_bytes}");
         drop(vault);
         fs::remove_dir_all(dir).unwrap();
