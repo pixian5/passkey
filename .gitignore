@@ -65,6 +65,10 @@ playwright-report/
 
 # Runtime data and process files
 apps/pass-web/data/
+
+# 手动发布包与停服备份可能包含配置和生产数据
+pass-web-*.tar.gz
+data-config.tar.gz
 apps/sync_server_ubuntu/data/
 .test-backups/
 *.log
