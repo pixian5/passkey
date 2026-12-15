@@ -43,6 +43,46 @@ class PasskeyProtocolTest {
         assertTrue(verifier.verify(decoder.decode(response.getString("signature"))))
     }
 
+    @Test fun clientHashHandlingIsConsistentForCreateAndGet() {
+        val native = "android:apk-key-hash:synthetic"
+        val browser = "https://example.com"
+        val request = JSONObject().put("rpId", "example.com").put("challenge", "YQ")
+        val digest = MessageDigest.getInstance("SHA-256").digest("browser-input".toByteArray())
+        val (record, created) = PasskeyProtocol.create(options(), browser, digest)
+        assertFalse(created.getJSONObject("response").has("clientDataJSON"))
+        val signed = PasskeyProtocol.assertion(request, record, browser, digest).getJSONObject("response")
+        assertFalse(signed.has("clientDataJSON"))
+        val decoder = Base64.getUrlDecoder()
+        val jwk = record.getJSONObject("publicJwk")
+        val parameters = AlgorithmParameters.getInstance("EC").apply { init(ECGenParameterSpec("secp256r1")) }
+            .getParameterSpec(ECParameterSpec::class.java)
+        val publicKey = KeyFactory.getInstance("EC").generatePublic(ECPublicKeySpec(ECPoint(
+            BigInteger(1, decoder.decode(jwk.getString("x"))), BigInteger(1, decoder.decode(jwk.getString("y")))), parameters))
+        val verifier = Signature.getInstance("SHA256withECDSA")
+        verifier.initVerify(publicKey)
+        verifier.update(decoder.decode(signed.getString("authenticatorData")) + digest)
+        assertTrue(verifier.verify(decoder.decode(signed.getString("signature"))))
+        for ((origin, hash) in listOf(browser to ByteArray(31), browser to ByteArray(33), native to digest)) {
+            assertThrows(IllegalArgumentException::class.java) { PasskeyProtocol.create(options(), origin, hash) }
+            assertThrows(IllegalArgumentException::class.java) { PasskeyProtocol.assertion(request, record, origin, hash) }
+        }
+    }
+
+    @Test fun encryptedSyncRoundTripAndCapacityUseActualWireBytes() {
+        val syncKey = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { it.toByte() })
+        val payload = JSONObject().put("accounts", JSONArray().put(JSONObject().put("note", "跨端测试")))
+            .put("folders", JSONArray()).put("passkeys", JSONArray())
+        val wire = AndroidSync.envelope(payload, syncKey)
+        val size = wire.toByteArray().size
+        assertEquals("跨端测试", AndroidVaultCrypto.importSyncBundle(wire, syncKey)
+            .getJSONArray("accounts").getJSONObject(0).getString("note"))
+        assertEquals(8388608L, AndroidSync.uploadLimit("0"))
+        assertEquals(8388608L, AndroidSync.uploadLimit(null))
+        AndroidSync.checkUpload(size, AndroidSync.uploadLimit(size.toString()))
+        assertThrows(SyncCapacityException::class.java) { AndroidSync.checkUpload(size, size.toLong() - 1) }
+        assertThrows(SyncCapacityException::class.java) { AndroidSync.checkUpload(size, size.toLong(), 413) }
+    }
+
     @Test fun wrongRpAndExcludedAlgorithmsAreRejected() {
         val options = options()
         options.put("attestation", "direct")

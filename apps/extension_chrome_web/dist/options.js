@@ -1,8 +1,8 @@
 (() => {
-  // extension_version.js
-  var PASS_EXTENSION_VERSION = "2.3.9";
+  // apps/extension_shared/extension_version.js
+  var PASS_EXTENSION_VERSION = "2.4.1";
 
-  // ../../core/pass_core/js/sync_policy.js
+  // core/pass_core/js/sync_policy.js
   var DEFAULT_DEVICE_NAME = "PassDevice";
   var FIXED_NEW_ACCOUNT_FOLDER_ID = "f16a2c4e-4a2a-43d5-a670-3f1767d41001";
   var FIXED_NEW_ACCOUNT_FOLDER_NAME = "\u65B0\u8D26\u53F7";
@@ -43,7 +43,7 @@
     return trimmed || fallback;
   }
 
-  // ../../core/pass_core/js/sync_alias_core.js
+  // core/pass_core/js/sync_alias_core.js
   function syncAliasGroups(accounts, helpers, options = {}) {
     if (!Array.isArray(accounts) || accounts.length < 2) {
       return { accounts, changed: false };
@@ -158,7 +158,7 @@
     return { accounts: next, changed };
   }
 
-  // account_core.js
+  // apps/extension_shared/account_core.js
   var ETLD2_SUFFIXES2 = new Set(ETLD2_SUFFIXES);
   var DOMAIN_ALIAS_GROUPS = Object.freeze([
     Object.freeze({
@@ -343,7 +343,7 @@
     return result.accounts;
   }
 
-  // ../../core/pass_core/js/wasm_merge_engine.js
+  // core/pass_core/js/wasm_merge_engine.js
   var engine;
   var loading;
   function initializeMergeEngine(bytes) {
@@ -392,7 +392,7 @@
   var evaluateSyncSafety = (request) => callMergeEngine({ ...request, op: "safety" });
   var reconcileAccountFolders = (accounts, folders) => callMergeEngine({ op: "reconcile", accounts, folders });
 
-  // lock_crypto.js
+  // apps/extension_shared/lock_crypto.js
   var LOCK_CREDENTIAL_VERSION = 2;
   var LOCK_PBKDF2_ITERATIONS = 31e4;
   function bytesToBase64(bytes) {
@@ -470,7 +470,7 @@
     return difference === 0;
   }
 
-  // sync_outbox.js
+  // apps/extension_shared/sync_outbox.js
   function syncTargetKey(target) {
     return `${String(target?.kind || "").trim()}|${String(target?.url || "").trim()}`;
   }
@@ -520,7 +520,7 @@
     return normalizeSyncOutbox(value).filter((item) => active.has(item.targetKey));
   }
 
-  // data_store.js
+  // apps/extension_shared/data_store.js
   var DB_NAME = "pass.local.db.v1";
   var DB_VERSION = 1;
   var STORE_COLLECTIONS = "collections";
@@ -1113,7 +1113,7 @@
     await setHistory([entry, ...current]);
   }
 
-  // lock_state.js
+  // apps/extension_shared/lock_state.js
   var STORAGE_KEY_LOCK_ENABLED = "pass.lock.enabled";
   var STORAGE_KEY_LOCK_POLICY = "pass.lock.policy";
   var STORAGE_KEY_LOCK_IDLE_MINUTES = "pass.lock.idleMinutes";
@@ -1158,7 +1158,7 @@
     };
   }
 
-  // sync_crypto.js
+  // apps/extension_shared/sync_crypto.js
   var SYNC_ENCRYPTED_SCHEMA_V1 = "pass.sync.encrypted.v1";
   var SYNC_PLAINTEXT_SCHEMA = "pass.sync.bundle.v2";
   function generateSyncEncryptionKey() {
@@ -1267,7 +1267,7 @@
     return base64ToBytes2(base64 + "=".repeat((4 - base64.length % 4) % 4));
   }
 
-  // secure_random.js
+  // apps/extension_shared/secure_random.js
   function secureRandomUuid(cryptoApi = globalThis.crypto) {
     if (typeof cryptoApi?.randomUUID === "function") return cryptoApi.randomUUID();
     if (typeof cryptoApi?.getRandomValues !== "function") {
@@ -1283,7 +1283,7 @@
     return `pass-${Number(now)}-${secureRandomUuid(cryptoApi)}`;
   }
 
-  // download_file.js
+  // apps/extension_shared/download_file.js
   function downloadTextFile(fileName, content, mimeType, {
     documentRef = globalThis.document,
     urlRef = globalThis.URL,
@@ -1318,7 +1318,7 @@
     });
   }
 
-  // options.js
+  // apps/extension_shared/options.js
   var STORAGE_KEY_DEVICE_NAME = "pass.deviceName";
   var STORAGE_KEY_SYNC_ENABLE_WEBDAV = "pass.sync.enableWebDAV.v3";
   var STORAGE_KEY_SYNC_ENABLE_SELF_HOSTED_SERVER = "pass.sync.enableSelfHostedServer.v3";

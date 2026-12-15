@@ -1,5 +1,5 @@
 (() => {
-  // lock_crypto.js
+  // apps/extension_shared/lock_crypto.js
   var LOCK_CREDENTIAL_VERSION = 2;
   var LOCK_PBKDF2_ITERATIONS = 31e4;
   function bytesToBase64(bytes) {
@@ -77,7 +77,7 @@
     return difference === 0;
   }
 
-  // ../../core/pass_core/js/sync_policy.js
+  // core/pass_core/js/sync_policy.js
   var DEFAULT_DEVICE_NAME = "PassDevice";
   var FIXED_NEW_ACCOUNT_FOLDER_ID = "f16a2c4e-4a2a-43d5-a670-3f1767d41001";
   var FIXED_NEW_ACCOUNT_FOLDER_NAME = "\u65B0\u8D26\u53F7";
@@ -124,7 +124,7 @@
     return trimmed || fallback;
   }
 
-  // sync_outbox.js
+  // apps/extension_shared/sync_outbox.js
   function syncTargetKey(target) {
     return `${String(target?.kind || "").trim()}|${String(target?.url || "").trim()}`;
   }
@@ -226,7 +226,7 @@
       operationId: operationId || (sameLogicalWrite ? previous.operationId : ""),
       sourceType,
       scope,
-      status: attempts >= SYNC_OUTBOX_MAX_ATTEMPTS ? "paused" : "pendingRetry",
+      status: error?.code === "PAYLOAD_TOO_LARGE" || attempts >= SYNC_OUTBOX_MAX_ATTEMPTS ? "paused" : "pendingRetry",
       createdAtMs: sameLogicalWrite ? previous.createdAtMs : nowMs,
       attempts,
       lastAttemptAtMs: nowMs,
@@ -241,7 +241,7 @@
     return normalizeSyncOutbox(value).filter((item) => active.has(item.targetKey));
   }
 
-  // data_store.js
+  // apps/extension_shared/data_store.js
   var DB_NAME = "pass.local.db.v1";
   var DB_VERSION = 1;
   var STORE_COLLECTIONS = "collections";
@@ -1112,7 +1112,7 @@
     await setHistory([entry, ...current]);
   }
 
-  // webauthn_client_data.js
+  // apps/extension_shared/webauthn_client_data.js
   function normalizeHttpOrigin(value) {
     const raw = String(value || "").trim();
     if (!raw || raw === "null") return "";
@@ -1154,7 +1154,7 @@
     return results;
   }
 
-  // passkey_store.js
+  // apps/extension_shared/passkey_store.js
   var COSE_ALG_ES256 = -7;
   var COSE_ALG_RS256 = -257;
   var SUPPORTED_COSE_ALG_SET = /* @__PURE__ */ new Set([COSE_ALG_ES256, COSE_ALG_RS256]);
@@ -1974,10 +1974,10 @@
     return { name, message, code };
   }
 
-  // extension_version.js
-  var PASS_EXTENSION_VERSION = "2.3.9";
+  // apps/extension_shared/extension_version.js
+  var PASS_EXTENSION_VERSION = "2.4.1";
 
-  // webauthn_diagnostics.js
+  // apps/extension_shared/webauthn_diagnostics.js
   var MAX_DIAGNOSTIC_EVENTS = 40;
   var diagnosticWriteChain = Promise.resolve();
   var STORAGE_KEY_PASSKEY_DIAGNOSTICS = "pass.webauthn.diagnostics.v1";
@@ -2273,7 +2273,7 @@
     };
   }
 
-  // ../../core/pass_core/js/sync_alias_core.js
+  // core/pass_core/js/sync_alias_core.js
   function syncAliasGroups(accounts, helpers, options = {}) {
     if (!Array.isArray(accounts) || accounts.length < 2) {
       return { accounts, changed: false };
@@ -2388,7 +2388,7 @@
     return { accounts: next, changed };
   }
 
-  // account_core.js
+  // apps/extension_shared/account_core.js
   var ETLD2_SUFFIXES2 = new Set(ETLD2_SUFFIXES);
   var DOMAIN_ALIAS_GROUPS = Object.freeze([
     Object.freeze({
@@ -2573,7 +2573,7 @@
     return result.accounts;
   }
 
-  // ../../core/pass_core/js/wasm_merge_engine.js
+  // core/pass_core/js/wasm_merge_engine.js
   var engine;
   var loading;
   function initializeMergeEngine(bytes) {
@@ -2621,7 +2621,7 @@
   var mergePasskeyCollections = (local, remote) => callMergeEngine({ op: "passkeys", local, remote });
   var evaluateSyncSafety = (request) => callMergeEngine({ ...request, op: "safety" });
 
-  // lock_state.js
+  // apps/extension_shared/lock_state.js
   var STORAGE_KEY_LOCK_ENABLED = "pass.lock.enabled";
   var STORAGE_KEY_LOCK_POLICY = "pass.lock.policy";
   var STORAGE_KEY_LOCK_IDLE_MINUTES = "pass.lock.idleMinutes";
@@ -2631,7 +2631,7 @@
   var LOCK_POLICY_IDLE_TIMEOUT = "idleTimeout";
   var LOCK_STATE_CHANGED_MESSAGE = "PASS_LOCK_STATE_CHANGED";
 
-  // sync_crypto.js
+  // apps/extension_shared/sync_crypto.js
   var SYNC_ENCRYPTED_SCHEMA_V1 = "pass.sync.encrypted.v1";
   var SYNC_PLAINTEXT_SCHEMA = "pass.sync.bundle.v2";
   function normalizeSyncEncryptionKey(value) {
@@ -2734,13 +2734,13 @@
     return base64ToBytes2(base64 + "=".repeat((4 - base64.length % 4) % 4));
   }
 
-  // message_security.js
+  // apps/extension_shared/message_security.js
   function isTrustedExtensionMessageSender(sender, runtimeId) {
     const expectedId = String(runtimeId || "").trim();
     return Boolean(expectedId && String(sender?.id || "") === expectedId);
   }
 
-  // secure_random.js
+  // apps/extension_shared/secure_random.js
   function secureRandomUuid(cryptoApi = globalThis.crypto) {
     if (typeof cryptoApi?.randomUUID === "function") return cryptoApi.randomUUID();
     if (typeof cryptoApi?.getRandomValues !== "function") {
@@ -2756,7 +2756,7 @@
     return `pass-${Number(now)}-${secureRandomUuid(cryptoApi)}`;
   }
 
-  // sync_report.js
+  // apps/extension_shared/sync_report.js
   var SYNC_REPORT_VERSION = 1;
   function buildSyncOperationReport(input = {}) {
     const safe = input.safe !== false;
@@ -2794,10 +2794,13 @@
     if (input.revision != null && Number.isFinite(Number(input.revision))) {
       report.revision = Math.max(0, Math.trunc(Number(input.revision)));
     }
+    for (const field of ["payloadBytes", "maxBodyBytes"]) {
+      if (Number.isSafeInteger(input[field]) && input[field] > 0) report[field] = input[field];
+    }
     return report;
   }
 
-  // background.js
+  // apps/extension_shared/background.js
   var PASSKEY_LOG_PREFIX2 = "[Pass background]";
   var SYNC_LOG_PREFIX = "[Pass sync]";
   function logPasskeyFlow(event, details = {}) {
@@ -3163,6 +3166,8 @@
       localAccounts: visibleSyncCount(localPayload.accounts),
       remoteAccounts: visibleSyncCount(primaryRemotePayload?.accounts),
       mergedAccounts: visibleSyncCount(finalPayload.accounts),
+      payloadBytes: primaryTarget.payloadBytes,
+      maxBodyBytes: primaryTarget.maxBodyBytes,
       applied,
       remotePulled: true,
       ...fields
@@ -3269,6 +3274,9 @@
       };
     }
     if (dryRun) {
+      const previewBundle = await buildSyncBundleFromPayload(finalPayload);
+      const previewWire = await encryptSyncBundleDocument(previewBundle, await getOrCreateSyncEncryptionKey());
+      primaryTarget.payloadBytes = new TextEncoder().encode(JSON.stringify(previewWire, null, 2)).byteLength;
       const mirrorReasons = targets.filter((target) => target !== primaryTarget && !target.pullFailed).flatMap((target) => validateSyncSafety(finalPayload, target.remotePayload, finalPayload, "localOverwriteRemote").reasons);
       return {
         report: makeReport({
@@ -3303,6 +3311,7 @@
     let primaryPushFailed = false;
     let concurrencyError = null;
     let safetyBlocked = false;
+    let capacityBlocked = false;
     let confirmedTargets = 0;
     let uploadedTargets = 0;
     let identicalTargets = 0;
@@ -3339,6 +3348,7 @@
           continue;
         }
         if (persistedContext && !forceOutboxRetry && !isSyncOutboxReady(persistedContext)) {
+          capacityBlocked ||= persistedContext.status === "paused" && persistedContext.lastErrorCode === "PAYLOAD_TOO_LARGE";
           pushErrors.push(`${target.label}: \u8865\u507F\u4EFB\u52A1${persistedContext.status === "paused" ? "\u5DF2\u6682\u505C\uFF0C\u7B49\u5F85\u624B\u52A8\u91CD\u8BD5" : "\u6B63\u5728\u7B49\u5F85\u9000\u907F\u91CD\u8BD5"}`);
           if (target === primaryTarget) primaryPushFailed = true;
           continue;
@@ -3366,6 +3376,7 @@
             break;
           }
         } else {
+          capacityBlocked ||= error.code === "PAYLOAD_TOO_LARGE";
           const failedPayload = error.payload || candidatePayload;
           const nextOutbox = upsertSyncOutbox([...outboxByTarget.values()], {
             targetKey,
@@ -3403,12 +3414,12 @@
       safe: !safetyBlocked,
       reasons: pushErrors,
       message,
-      code: concurrencyError ? "LOCAL_CHANGED" : safetyBlocked ? "SAFETY_BLOCKED" : null,
+      code: concurrencyError ? "LOCAL_CHANGED" : safetyBlocked ? "SAFETY_BLOCKED" : capacityBlocked ? "PAYLOAD_TOO_LARGE" : null,
       pushed: confirmedTargets === targets.length,
       pendingRetry: outboxByTarget.size > 0,
       uploadedTargets,
       identicalTargets,
-      retryable: Boolean(concurrencyError) || pushErrors.length > 0 && !safetyBlocked,
+      retryable: Boolean(concurrencyError) || pushErrors.length > 0 && !safetyBlocked && !capacityBlocked,
       stage: concurrencyError ? "checkingLocalConcurrency" : safetyBlocked ? "safetyChecking" : pushErrors.length ? "pushingRemote" : "completed",
       etag: primaryTarget.remoteEtag
     }) };
@@ -4270,6 +4281,7 @@
     const currentPayload = normalizeSyncPayloadShape(await readBusinessDataFromStore());
     const currentHash = await syncPayloadSha256(currentPayload);
     if (!matchingSyncOutboxItem(pending, currentHash)) return false;
+    if (!forceResume && !isSyncOutboxReady(pending)) return true;
     await setSyncOutbox(upsertSyncOutbox(items, {
       targetKey,
       payload: pending.payload,
@@ -5032,6 +5044,9 @@
       status: response.status,
       etag: response.headers.get("ETag")
     });
+    const rawLimit = response.headers.get("X-Sync-Max-Body-Bytes") || "";
+    const limit = Number(rawLimit);
+    target.maxBodyBytes = /^\d+$/.test(rawLimit) && Number.isSafeInteger(limit) && limit > 0 ? limit : target.kind === "server" ? 8 * 1024 * 1024 : void 0;
     if (response.status === 404) return { payload: null, etag: null, encrypted: false };
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const text = await response.text();
@@ -5114,12 +5129,22 @@
     if (target.syncSessionId) headers["X-Sync-Session-Id"] = target.syncSessionId;
     if (target.operationId) headers["X-Sync-Operation-Id"] = target.operationId;
     headers["X-Sync-Client-Version"] = PASS_EXTENSION_VERSION;
+    const body = JSON.stringify(encryptedBundle, null, 2);
+    target.payloadBytes = new TextEncoder().encode(body).byteLength;
+    const sizeError = () => Object.assign(
+      new Error(
+        `\u540C\u6B65\u5305 ${target.payloadBytes} \u5B57\u8282\u8D85\u8FC7\u76EE\u6807\u5BB9\u91CF\uFF0C\u5DF2\u4FDD\u7559\u672C\u5730\u6570\u636E\uFF0C\u8BF7\u8C03\u6574\u540E\u624B\u52A8\u91CD\u8BD5`
+      ),
+      { code: "PAYLOAD_TOO_LARGE", status: 413 }
+    );
+    logSyncFlow("sync-size", { kind: target.kind, bytes: target.payloadBytes, limit: target.maxBodyBytes });
+    if (target.maxBodyBytes && target.payloadBytes > target.maxBodyBytes) throw sizeError();
     let response;
     try {
       response = await fetchWithSyncTimeout(target.url, {
         method: "PUT",
         headers,
-        body: JSON.stringify(encryptedBundle, null, 2)
+        body
       });
     } catch (error) {
       logSyncFlow("push-fetch-error", {
@@ -5139,6 +5164,7 @@
       etag: response.headers.get("ETag"),
       ifMatch
     });
+    if (response.status === 413) throw sizeError();
     if (!response.ok) {
       const error = new Error(`HTTP ${response.status}`);
       error.status = response.status;
@@ -5189,6 +5215,7 @@
           updateRemoteConcurrencyState(target, result.etag, result.revision);
           return { payload: candidate };
         } catch (error) {
+          if (error.code === "PAYLOAD_TOO_LARGE") throw error;
           if (error.status !== 412 && error.status !== 428) {
             try {
               updateFromPull(await pullRemotePayload(target));

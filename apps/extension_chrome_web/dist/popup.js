@@ -1,5 +1,5 @@
 (() => {
-  // ../../core/pass_core/js/sync_policy.js
+  // core/pass_core/js/sync_policy.js
   var DEFAULT_DEVICE_NAME = "PassDevice";
   var FIXED_NEW_ACCOUNT_FOLDER_ID = "f16a2c4e-4a2a-43d5-a670-3f1767d41001";
   var ETLD2_SUFFIXES = [
@@ -38,7 +38,7 @@
     return trimmed || fallback;
   }
 
-  // ../../core/pass_core/js/sync_alias_core.js
+  // core/pass_core/js/sync_alias_core.js
   function syncAliasGroups(accounts2, helpers, options = {}) {
     if (!Array.isArray(accounts2) || accounts2.length < 2) {
       return { accounts: accounts2, changed: false };
@@ -153,7 +153,7 @@
     return { accounts: next, changed };
   }
 
-  // account_core.js
+  // apps/extension_shared/account_core.js
   var ETLD2_SUFFIXES2 = new Set(ETLD2_SUFFIXES);
   var DOMAIN_ALIAS_GROUPS = Object.freeze([
     Object.freeze({
@@ -371,7 +371,7 @@
     return result.accounts;
   }
 
-  // lock_crypto.js
+  // apps/extension_shared/lock_crypto.js
   var LOCK_CREDENTIAL_VERSION = 2;
   var LOCK_PBKDF2_ITERATIONS = 31e4;
   function bytesToBase64(bytes) {
@@ -402,7 +402,7 @@
     return { version, saltBase64, digestBase64, iterations };
   }
 
-  // data_store.js
+  // apps/extension_shared/data_store.js
   var DB_NAME = "pass.local.db.v1";
   var DB_VERSION = 1;
   var STORE_COLLECTIONS = "collections";
@@ -827,7 +827,7 @@
     await setHistory([entry, ...current]);
   }
 
-  // lock_state.js
+  // apps/extension_shared/lock_state.js
   var STORAGE_KEY_LOCK_ENABLED = "pass.lock.enabled";
   var STORAGE_KEY_LOCK_POLICY = "pass.lock.policy";
   var STORAGE_KEY_LOCK_IDLE_MINUTES = "pass.lock.idleMinutes";
@@ -878,10 +878,10 @@
     };
   }
 
-  // extension_version.js
-  var PASS_EXTENSION_VERSION = "2.3.9";
+  // apps/extension_shared/extension_version.js
+  var PASS_EXTENSION_VERSION = "2.4.1";
 
-  // popup.js
+  // apps/extension_shared/popup.js
   var STORAGE_KEY_DEVICE_NAME = "pass.deviceName";
   var TOTP_PERIOD_SECONDS = 30;
   var TOTP_DIGITS = 6;

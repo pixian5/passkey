@@ -221,7 +221,10 @@ pub fn record_failure(
         .map(|item| item.attempts + 1)
         .unwrap_or(1)
         .min(MAX_ATTEMPTS);
-    let status = if attempts >= MAX_ATTEMPTS {
+    let status = if attempts >= MAX_ATTEMPTS
+        || error.contains("SYNC_PAYLOAD_TOO_LARGE")
+        || error.contains("HTTP 413")
+    {
         "paused"
     } else {
         "pendingRetry"
@@ -306,6 +309,29 @@ pub fn remove_inactive(data_dir: &Path, active_source_keys: &[String]) -> Result
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn oversized_task_is_paused_on_first_failure() {
+        let path = std::env::temp_dir().join(format!("pass-outbox-size-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).unwrap();
+        let payload = SyncPayload::default();
+        let context = new_context(&payload, SyncMode::Merge);
+        record_failure(
+            &path,
+            "server|https://sync",
+            &payload,
+            &context,
+            None,
+            None,
+            "SYNC_PAYLOAD_TOO_LARGE",
+        )
+        .unwrap();
+        let item = load(&path).unwrap().pop().unwrap();
+        assert_eq!(item.status, "paused");
+        assert!(!is_ready(&item, false));
+        assert!(is_ready(&item, true));
+        fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn same_payload_reuses_context_and_changed_payload_gets_new_item() {

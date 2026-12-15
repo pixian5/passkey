@@ -24,6 +24,9 @@ import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+internal class SyncCapacityException(val bytes: Int, val limit: Long) :
+    IllegalStateException("同步包 $bytes 字节，目标公布上限 $limit 字节。已保留本地数据，调整容量后点立即同步。")
+
 /** 自动同步凭据仅以设备 Keystore 包装保存，主密码不会进入偏好或日志。 */
 object AndroidSync {
     private const val ALIAS = "pass.background.sync.v1"
@@ -49,6 +52,7 @@ object AndroidSync {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, deviceKey()) }
         try {
             context.getSharedPreferences("pass-sync", Context.MODE_PRIVATE).edit()
+                .remove("capacityPaused")
                 .putString("nonce", Base64.getEncoder().encodeToString(cipher.iv))
                 .putString("sealed", Base64.getEncoder().encodeToString(cipher.doFinal(config))).commit()
         } finally { config.fill(0) }
@@ -64,8 +68,11 @@ object AndroidSync {
         if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS)
     }
 
-    fun syncConfigured(context: Context) {
+    @Synchronized
+    fun syncConfigured(context: Context, automatic: Boolean = false) {
         val prefs = context.getSharedPreferences("pass-sync", Context.MODE_PRIVATE)
+        // 暂停状态跨进程持久化，手动同步始终重新获取当前上限。
+        if (automatic && prefs.getBoolean("capacityPaused", false)) return
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(Cipher.DECRYPT_MODE, deviceKey(), GCMParameterSpec(128,
                 Base64.getDecoder().decode(prefs.getString("nonce", "")!!)))
@@ -75,6 +82,11 @@ object AndroidSync {
             val config = JSONObject(String(plain, Charsets.UTF_8))
             synchronize(context, config.getString("master"), config.getString("endpoint"),
                 config.getString("token"), config.getString("syncKey"))
+            prefs.edit().remove("capacityPaused").commit()
+        } catch (error: SyncCapacityException) {
+            prefs.edit().putBoolean("capacityPaused", true).commit()
+            android.util.Log.w("PassSync", "PAYLOAD_TOO_LARGE bytes=${error.bytes} limit=${error.limit} paused=true")
+            throw error
         } finally { plain.fill(0) }
     }
 
@@ -99,7 +111,13 @@ object AndroidSync {
         return String(bytes, Charsets.UTF_8)
     }
 
-    private fun envelope(payload: JSONObject, syncKey: String): String {
+    internal fun uploadLimit(value: String?): Long = value?.trim()?.toLongOrNull()?.takeIf { it > 0 } ?: 8L * 1024 * 1024
+
+    internal fun checkUpload(bytes: Int, limit: Long, status: Int = 0) {
+        if (bytes > limit || status == 413) throw SyncCapacityException(bytes, limit)
+    }
+
+    internal fun envelope(payload: JSONObject, syncKey: String): String {
         val key = Base64.getUrlDecoder().decode(syncKey)
         require(key.size == 32)
         val doc = JSONObject().put("schema", "pass.sync.bundle.v2").put("exportedAtMs", System.currentTimeMillis())
@@ -126,7 +144,9 @@ object AndroidSync {
                 val remote: JSONObject
                 val etag: String?
                 val emptyRemote: Boolean
+                val limit: Long
                 try {
+                    limit = uploadLimit(get.getHeaderField("X-Sync-Max-Body-Bytes"))
                     etag = get.getHeaderField("ETag")
                     emptyRemote = get.responseCode == 404
                     remote = if (emptyRemote) JSONObject().put("accounts", org.json.JSONArray())
@@ -144,11 +164,14 @@ object AndroidSync {
                 val wire = envelope(merged, syncKey).toByteArray()
                 val idempotency = "android-" + UUID.randomUUID().toString()
                 try {
+                    checkUpload(wire.size, limit)
+                    put.setFixedLengthStreamingMode(wire.size)
                     put.doOutput = true
                     put.setRequestProperty("Content-Type", "application/json")
                     put.setRequestProperty("Idempotency-Key", idempotency)
                     put.setRequestProperty(if (etag.isNullOrBlank()) "If-None-Match" else "If-Match", etag ?: "*")
                     put.outputStream.use { it.write(wire) }
+                    checkUpload(wire.size, limit, put.responseCode)
                     if (put.responseCode == 412 || put.responseCode == 428) return@repeat
                     require(put.responseCode in 200..299) { "同步上传失败：HTTP ${put.responseCode}" }
                     val receipt = JSONObject(download(put))
@@ -166,7 +189,10 @@ object AndroidSync {
 
 class AndroidSyncWorker(context: Context, parameters: WorkerParameters) : Worker(context, parameters) {
     override fun doWork(): Result = try {
-        AndroidSync.syncConfigured(applicationContext)
+        AndroidSync.syncConfigured(applicationContext, automatic = true)
+        Result.success()
+    } catch (_: SyncCapacityException) {
+        // 本轮结束，之后的周期任务读取暂停标记，不再访问网络。
         Result.success()
     } catch (_: Exception) {
         android.util.Log.w("PassSync", "后台同步未完成，保留本地数据并等待重试")

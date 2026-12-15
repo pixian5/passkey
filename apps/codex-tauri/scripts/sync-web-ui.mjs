@@ -45,6 +45,7 @@ async function syncExtensionUi() {
   await cp(sourceProvision, resolve(extensionDir, "provision.js"));
   await cp(sourceDndReorder, resolve(extensionDir, "dnd_reorder.js"));
   await cp(sourceSyncPreview, resolve(extensionDir, "sync_preview.js"));
+  await cp(resolve(root, "src/sync_center.js"), resolve(extensionDir, "sync_center.js"));
   await cp(sourceStyles, resolve(extensionDir, "web-options.css"));
   await cp(sourceSyncOutboxScheduler, resolve(extensionDir, "sync_outbox_scheduler.js"));
   await cp(sourceVaultImportExport, resolve(extensionDir, "vault_import_export.js"));

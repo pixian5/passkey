@@ -10,6 +10,7 @@ pub struct FetchResult {
     pub body: Option<Vec<u8>>,
     pub etag: Option<String>,
     pub empty: bool,
+    pub max_body_bytes: Option<usize>,
 }
 
 fn build_client() -> Result<Client, String> {
@@ -69,6 +70,23 @@ fn apply_auth(headers: &mut HeaderMap, token: &str) -> Result<(), String> {
     Ok(())
 }
 
+// 旧版自建服务没有声明容量，使用与服务端相同的默认值。
+fn server_limit(headers: &HeaderMap) -> usize {
+    headers
+        .get("X-Sync-Max-Body-Bytes")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8 * 1024 * 1024)
+}
+
+pub fn check_upload_size(bytes: usize, limit: Option<usize>) -> Result<(), String> {
+    if let Some(max) = limit.filter(|max| bytes > *max) {
+        return Err(format!("SYNC_PAYLOAD_TOO_LARGE: 同步包 {bytes} 字节超过上限 {max} 字节，已保留本地数据，调整后手动重试"));
+    }
+    Ok(())
+}
+
 /// GET /v2/sync/state — 404 means empty remote.
 pub fn get_sync_state(base_url: &str, token: &str) -> Result<FetchResult, String> {
     let url = state_url(base_url)?;
@@ -81,10 +99,12 @@ pub fn get_sync_state(base_url: &str, token: &str) -> Result<FetchResult, String
         .send()
         .map_err(|e| format!("拉取同步状态失败: {e}"))?;
     let status = resp.status();
+    let max_body_bytes = Some(server_limit(resp.headers()));
     if status == StatusCode::NOT_FOUND {
         return Ok(FetchResult {
             body: None,
             etag: None,
+            max_body_bytes,
             empty: true,
         });
     }
@@ -106,12 +126,14 @@ pub fn get_sync_state(base_url: &str, token: &str) -> Result<FetchResult, String
         return Ok(FetchResult {
             body: None,
             etag,
+            max_body_bytes,
             empty: true,
         });
     }
     Ok(FetchResult {
         body: Some(body),
         etag,
+        max_body_bytes,
         empty: false,
     })
 }
@@ -163,6 +185,12 @@ pub fn put_sync_state(
         .send()
         .map_err(|e| format!("推送同步状态失败: {e}"))?;
     let status = resp.status();
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        return Err(format!(
+            "SYNC_PAYLOAD_TOO_LARGE: 服务器拒绝 {} 字节的同步包，已保留本地数据，调整后手动重试",
+            body.len()
+        ));
+    }
     if status == StatusCode::PRECONDITION_FAILED || status == StatusCode::PRECONDITION_REQUIRED {
         return Err("PRECONDITION_FAILED".into());
     }

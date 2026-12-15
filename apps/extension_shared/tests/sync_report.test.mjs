@@ -25,6 +25,7 @@ const base = {
 };
 
 for (const [name, input] of [
+  ["容量超限", { ok: false, payloadBytes: 1025, maxBodyBytes: 1024, code: "PAYLOAD_TOO_LARGE", pendingRetry: true, stage: "pushingRemote" }],
   ["成功", { ok: true, safe: true, safety: "passed", message: "同步完成", applied: true, pushed: true, remotePulled: true, stage: "completed" }],
   ["成功含上传明细", { ok: true, safe: true, safety: "passed", message: "同步完成", applied: true, pushed: true, remotePulled: true, stage: "completed", uploadedTargets: 1, identicalTargets: 2 }],
   ["预览", { ok: true, dryRun: true, safe: true, safety: "passed", message: "预览完成", remotePulled: true, stage: "completed" }],

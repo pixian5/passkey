@@ -146,7 +146,7 @@ export function upsertSyncOutbox(value, {
     operationId: operationId || (sameLogicalWrite ? previous.operationId : ""),
     sourceType,
     scope,
-    status: attempts >= SYNC_OUTBOX_MAX_ATTEMPTS ? "paused" : "pendingRetry",
+    status: error?.code === "PAYLOAD_TOO_LARGE" || attempts >= SYNC_OUTBOX_MAX_ATTEMPTS ? "paused" : "pendingRetry",
     createdAtMs: sameLogicalWrite ? previous.createdAtMs : nowMs,
     attempts,
     lastAttemptAtMs: nowMs,

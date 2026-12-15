@@ -14,7 +14,7 @@ const token = process.env.PASS_WEB_SYNC_TEST_TOKEN;
 const webUrl = "http://127.0.0.1:" + process.env.PASS_WEB_EXTENSION_PORT;
 const key = randomBytes(32).toString("base64url");
 const context = await chromium.launchPersistentContext(profile, {
-  channel: "chromium",
+  ...(process.env.PASS_TEST_CHROMIUM ? { executablePath: process.env.PASS_TEST_CHROMIUM } : { channel: "chromium" }),
   headless: true,
   args: ["--disable-extensions-except=" + extension, "--load-extension=" + extension],
 });
@@ -250,7 +250,7 @@ try {
   const copiedStorage = await reopened.evaluate(() => chrome.storage.local.get(null));
   const copyProfile = await mkdtemp(path.join(os.tmpdir(), "pass-extension-copy-"));
   const copiedContext = await chromium.launchPersistentContext(copyProfile, {
-    channel: "chromium", headless: true,
+    ...(process.env.PASS_TEST_CHROMIUM ? { executablePath: process.env.PASS_TEST_CHROMIUM } : { channel: "chromium" }), headless: true,
     args: ["--disable-extensions-except=" + extension, "--load-extension=" + extension],
   });
   try {

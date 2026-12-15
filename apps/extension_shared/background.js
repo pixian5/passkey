@@ -503,6 +503,7 @@ async function runAutoSyncInternal(syncSessionId = createSyncIdempotencyKey(), o
     localAccounts: visibleSyncCount(localPayload.accounts),
     remoteAccounts: visibleSyncCount(primaryRemotePayload?.accounts),
     mergedAccounts: visibleSyncCount(finalPayload.accounts),
+    payloadBytes: primaryTarget.payloadBytes, maxBodyBytes: primaryTarget.maxBodyBytes,
     applied, remotePulled: true, ...fields,
   });
   const localChangedError = async (snapshot) => {
@@ -594,6 +595,9 @@ async function runAutoSyncInternal(syncSessionId = createSyncIdempotencyKey(), o
     };
   }
   if (dryRun) {
+    const previewBundle = await buildSyncBundleFromPayload(finalPayload);
+    const previewWire = await encryptSyncBundleDocument(previewBundle, await getOrCreateSyncEncryptionKey());
+    primaryTarget.payloadBytes = new TextEncoder().encode(JSON.stringify(previewWire, null, 2)).byteLength;
     const mirrorReasons = targets.filter((target) => target !== primaryTarget && !target.pullFailed)
       .flatMap((target) => validateSyncSafety(finalPayload, target.remotePayload, finalPayload, "localOverwriteRemote").reasons);
     return {
@@ -622,6 +626,7 @@ async function runAutoSyncInternal(syncSessionId = createSyncIdempotencyKey(), o
   let primaryPushFailed = false;
   let concurrencyError = null;
   let safetyBlocked = false;
+  let capacityBlocked = false;
   let confirmedTargets = 0;
   // pushed 只表示"所有目标已确认"；确认既可能来自真实上传，也可能来自
   // 远端内容已一致而跳过上传。分开计数，界面才能说明到底有没有传数据。
@@ -664,6 +669,7 @@ async function runAutoSyncInternal(syncSessionId = createSyncIdempotencyKey(), o
         continue;
       }
       if (persistedContext && !forceOutboxRetry && !isSyncOutboxReady(persistedContext)) {
+        capacityBlocked ||= persistedContext.status === "paused" && persistedContext.lastErrorCode === "PAYLOAD_TOO_LARGE";
         pushErrors.push(`${target.label}: 补偿任务${persistedContext.status === "paused" ? "已暂停，等待手动重试" : "正在等待退避重试"}`);
         if (target === primaryTarget) primaryPushFailed = true;
         continue;
@@ -690,6 +696,7 @@ async function runAutoSyncInternal(syncSessionId = createSyncIdempotencyKey(), o
           break;
         }
       } else {
+        capacityBlocked ||= error.code === "PAYLOAD_TOO_LARGE";
         const failedPayload = error.payload || candidatePayload;
         const nextOutbox = upsertSyncOutbox([...outboxByTarget.values()], {
           targetKey, mode: targetMode, payload: failedPayload, error,
@@ -720,10 +727,10 @@ async function runAutoSyncInternal(syncSessionId = createSyncIdempotencyKey(), o
   logSyncFlow("auto-sync-complete", { mode, applied, confirmedTargets, pushErrors });
   return { report: makeReport({
     ok: !pushErrors.length, safe: !safetyBlocked, reasons: pushErrors, message,
-    code: concurrencyError ? "LOCAL_CHANGED" : safetyBlocked ? "SAFETY_BLOCKED" : null,
+    code: concurrencyError ? "LOCAL_CHANGED" : safetyBlocked ? "SAFETY_BLOCKED" : capacityBlocked ? "PAYLOAD_TOO_LARGE" : null,
     pushed: confirmedTargets === targets.length, pendingRetry: outboxByTarget.size > 0,
     uploadedTargets, identicalTargets,
-    retryable: Boolean(concurrencyError) || (pushErrors.length > 0 && !safetyBlocked),
+    retryable: Boolean(concurrencyError) || (pushErrors.length > 0 && !safetyBlocked && !capacityBlocked),
     stage: concurrencyError ? "checkingLocalConcurrency" : safetyBlocked ? "safetyChecking"
       : pushErrors.length ? "pushingRemote" : "completed",
     etag: primaryTarget.remoteEtag,
@@ -1678,6 +1685,7 @@ async function advancePendingOutboxAfterPullFailure(target, error, forceResume =
   const currentPayload = normalizeSyncPayloadShape(await readBusinessDataFromStore());
   const currentHash = await syncPayloadSha256(currentPayload);
   if (!matchingSyncOutboxItem(pending, currentHash)) return false;
+  if (!forceResume && !isSyncOutboxReady(pending)) return true;
   await setSyncOutbox(upsertSyncOutbox(items, {
     targetKey,
     payload: pending.payload,
@@ -2570,6 +2578,11 @@ async function pullRemotePayload(target) {
     status: response.status,
     etag: response.headers.get("ETag"),
   });
+  // 首次同步的空远端也会宣告上限。其他协议只采用明确声明的限制。
+  const rawLimit = response.headers.get("X-Sync-Max-Body-Bytes") || "";
+  const limit = Number(rawLimit);
+  target.maxBodyBytes = /^\d+$/.test(rawLimit) && Number.isSafeInteger(limit) && limit > 0
+    ? limit : target.kind === "server" ? 8 * 1024 * 1024 : undefined;
   if (response.status === 404) return { payload: null, etag: null, encrypted: false };
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const text = await response.text();
@@ -2664,12 +2677,20 @@ async function pushRemotePayload(target, payload, ifMatch = null, idempotencyKey
   if (target.syncSessionId) headers["X-Sync-Session-Id"] = target.syncSessionId;
   if (target.operationId) headers["X-Sync-Operation-Id"] = target.operationId;
   headers["X-Sync-Client-Version"] = PASS_EXTENSION_VERSION;
+  // 只序列化一次。按实际发送的 UTF-8 字节数判断，不按字符数判断。
+  const body = JSON.stringify(encryptedBundle, null, 2);
+  target.payloadBytes = new TextEncoder().encode(body).byteLength;
+  const sizeError = () => Object.assign(new Error(
+    `同步包 ${target.payloadBytes} 字节超过目标容量，已保留本地数据，请调整后手动重试`),
+  { code: "PAYLOAD_TOO_LARGE", status: 413 });
+  logSyncFlow("sync-size", { kind: target.kind, bytes: target.payloadBytes, limit: target.maxBodyBytes });
+  if (target.maxBodyBytes && target.payloadBytes > target.maxBodyBytes) throw sizeError();
   let response;
   try {
     response = await fetchWithSyncTimeout(target.url, {
       method: "PUT",
       headers,
-      body: JSON.stringify(encryptedBundle, null, 2),
+      body,
     });
   } catch (error) {
     logSyncFlow("push-fetch-error", {
@@ -2689,6 +2710,7 @@ async function pushRemotePayload(target, payload, ifMatch = null, idempotencyKey
     etag: response.headers.get("ETag"),
     ifMatch,
   });
+  if (response.status === 413) throw sizeError();
   if (!response.ok) {
     const error = new Error(`HTTP ${response.status}`);
     error.status = response.status;
@@ -2745,6 +2767,7 @@ async function pushRemotePayloadWithRetry(target, payload, context = {}) {
         updateRemoteConcurrencyState(target, result.etag, result.revision);
         return { payload: candidate };
       } catch (error) {
+        if (error.code === "PAYLOAD_TOO_LARGE") throw error;
         if (error.status !== 412 && error.status !== 428) {
           try {
             updateFromPull(await pullRemotePayload(target));

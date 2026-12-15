@@ -90,6 +90,11 @@
 
           <div id="listEmpty" class="list-empty" hidden>暂无账号</div>
           <div class="account-scroll">
+            <div id="accountPager" class="account-pager" hidden>
+              <button type="button" id="pagePrevious">上一页</button>
+              <span id="pageRange" aria-live="polite"></span>
+              <button type="button" id="pageNext">下一页</button>
+            </div>
             <div class="account-stack" id="accountRows"></div>
           </div>
         </section>
@@ -322,7 +327,15 @@
           <!-- 同步 -->
           <section class="settings-pane" data-pane="sync">
             <div class="settings-group">
-              <h3>同步操作</h3>
+              <h3>同步管理中心</h3>
+              <section class="sync-center" id="syncCenter" aria-label="同步概览">
+                <div data-targets aria-live="polite"></div>
+                <div data-counts></div>
+                <div class="form-actions wrap">
+                  <details><summary>本次会话历史与冲突（最近 30 条）</summary><ol data-history></ol></details>
+                  <button type="button" data-export>导出脱敏诊断</button>
+                </div>
+              </section>
               <div class="form-actions wrap">
                 <button type="button" id="btn-sync-preview">预览合并</button>
                 <button type="button" class="sync-action sync-merge" id="btn-sync-merge">合并</button>

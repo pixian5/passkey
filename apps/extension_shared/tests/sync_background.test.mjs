@@ -89,10 +89,11 @@ function harness({ key = '', fallbackKeys = [], mode = 'merge', beforePut = null
       const state = remote.get(url);
       const target = targets.find((item) => item.url === url);
       if (options.method === 'GET') {
-        if (state.payload == null) return new Response(null, { status: 404 });
+        const headers = state.limit ? { 'X-Sync-Max-Body-Bytes': String(state.limit) } : {};
+        if (state.payload == null) return new Response(null, { status: 404, headers });
         const document = { schema: 'pass.sync.bundle.v2', exportedAtMs: 1, source: {}, payload: clone(state.payload) };
         const wire = state.encrypted ? await encryptSyncBundleDocument(document, state.wireKey) : document;
-        return new Response(JSON.stringify(wire), { status: 200, headers: { ETag: state.etag, 'X-Sync-Revision': String(state.revision) } });
+        return new Response(JSON.stringify(wire), { status: 200, headers: { ...headers, ETag: state.etag, 'X-Sync-Revision': String(state.revision) } });
       }
       assert.equal(options.method, 'PUT');
       const wire = JSON.parse(options.body);
@@ -134,6 +135,48 @@ function harness({ key = '', fallbackKeys = [], mode = 'merge', beforePut = null
     run(requestedMode = mode, options = {}) { return context.runAutoSyncInternal('synthetic-review-session', { mode: requestedMode, ...options }); },
   };
 }
+test('空远端预检按字节暂停，补偿不盲传，手动重试重新读取容量', async () => {
+  const h = harness();
+  h.setLocal({ ...base, accounts: [{ ...accountA, note: '测试'.repeat(2048) }] });
+  const target = h.addTarget('primary', null);
+  const remote = h.remote.get(target.url);
+  remote.limit = 1024;
+  const { report } = await h.run();
+  assert.equal(report.code, 'PAYLOAD_TOO_LARGE');
+  assert.equal(report.retryable, false);
+  assert.equal(report.pendingRetry, true);
+  assert.equal(report.maxBodyBytes, 1024);
+  assert.ok(report.payloadBytes > 12288);
+  assert.equal(h.queue()[0].status, 'paused');
+  assert.equal(h.local().accounts[0].note.length, 4096);
+  remote.limit = report.payloadBytes;
+  await h.run('merge', { resumeOutbox: true });
+  assert.equal(h.puts.length, 0);
+  assert.equal(remote.payload, null);
+  assert.equal((await h.run('merge', { forceOutboxRetry: true })).report.ok, true);
+  assert.equal(h.puts.length, 1);
+  assert.equal(h.queue().length, 0);
+});
+
+test('代理 413 直接暂停，网络中断可重试并保留后续编辑', async () => {
+  for (const status of [413, 503]) {
+    let offline = true;
+    const h = harness({ beforePut: async () => {
+      if (offline) throw Object.assign(new Error('synthetic'), { status });
+    } });
+    h.setLocal(base);
+    h.addTarget('primary', null);
+    const { report } = await h.run();
+    assert.equal(report.retryable, status === 503);
+    assert.equal(h.queue()[0].status, status === 413 ? 'paused' : 'pendingRetry');
+    offline = false;
+    h.setLocal({ ...base, accounts: [{ ...accountA, note: '重连后编辑', updatedAtMs: 500, noteUpdatedAtMs: 500 }] });
+    assert.equal((await h.run('merge', { resumeOutbox: true })).report.ok, true);
+    assert.equal(h.puts.at(-1).payload.accounts[0].note, '重连后编辑');
+    assert.equal(h.queue().length, 0);
+  }
+});
+
 const accountA = {
   recordId: '00000000-0000-4000-8000-000000000001', accountId: 'synthetic-a',
   canonicalSite: 'example.test', sites: ['example.test'], username: 'synthetic-a',

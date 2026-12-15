@@ -50,6 +50,8 @@
     "operationId": { "type": "string" },
     "code": { "type": "string" },
     "etag": { "type": "string" },
+    "payloadBytes": { "type": "integer", "minimum": 0 },
+    "maxBodyBytes": { "type": "integer", "minimum": 1 },
     "uploadedTargets": {
       "type": "integer",
       "minimum": 0,

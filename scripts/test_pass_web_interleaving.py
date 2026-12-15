@@ -132,10 +132,25 @@ def main():
             assert oversized[0] == 200, oversized
             assert oversized[1]["result"]["report"]["retryable"] is False, oversized
             assert oversized[1]["result"]["report"]["code"] == "PAYLOAD_TOO_LARGE", oversized
+            report = oversized[1]["result"]["report"]
+            assert report["payloadBytes"] > report["maxBodyBytes"] == 8 * 1024 * 1024
             assert server.repository.get("test") == remote_before
+            # 暂停状态必须经得起进程重启，后台补偿不能覆盖后续编辑。
+            process.kill()
+            process.wait(5)
+            start()
             queue = rpc("get_sync_outbox_status")[1]["result"]
             assert queue[0]["status"] == "paused", queue
             assert len(rpc("get_app_state")[1]["result"]["activeAccounts"][0]["note"]) == 9 * 1024 * 1024
+            slept = rpc("sync_now_mode", {"mode": "merge", "resumeOutbox": True, "forceOutboxRetry": False})
+            assert slept[1]["result"]["report"]["retryable"] is False, slept[0]
+            assert server.repository.get("test") == remote_before
+            assert rpc("update_account", {"id": record_id, "input": {
+                "sites": ["synthetic.invalid"], "note": "reconnected"}})[0] == 200
+            retry = rpc("sync_now_mode", {"mode": "merge", "forceOutboxRetry": True})
+            assert retry[1]["result"]["report"]["ok"], retry[0]
+            assert not rpc("get_sync_outbox_status")[1]["result"]
+            assert rpc("get_app_state")[1]["result"]["activeAccounts"][0]["note"] == "reconnected"
             print("PASS_WEB_SLOW_SYNC_LOCAL_MUTATIONS_CRASH_OK")
             print("PASS_SYNC_8MIB_LIMIT_LOCAL_PRESERVED_OK")
         finally:

@@ -1,8 +1,8 @@
 (() => {
-  // extension_version.js
-  var PASS_EXTENSION_VERSION = "2.3.9";
+  // apps/extension_shared/extension_version.js
+  var PASS_EXTENSION_VERSION = "2.4.1";
 
-  // webauthn_client_data.js
+  // apps/extension_shared/webauthn_client_data.js
   function normalizeHttpOrigin(value) {
     const raw = String(value || "").trim();
     if (!raw || raw === "null") return "";
@@ -62,7 +62,7 @@
     };
   }
 
-  // webauthn_response.js
+  // apps/extension_shared/webauthn_response.js
   function normalizeBase64url(input) {
     return String(input || "").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
   }
@@ -132,7 +132,7 @@
     };
   }
 
-  // webauthn_routing.js
+  // apps/extension_shared/webauthn_routing.js
   function explainCreateManageability({
     hasChallenge,
     hasUserId,
@@ -165,7 +165,7 @@
     return code === "PASSKEY_NOT_FOUND" || code === "PASSKEY_USE_BROWSER";
   }
 
-  // webauthn_injected.js
+  // apps/extension_shared/webauthn_injected.js
   (() => {
     const BRIDGE_SOURCE = "pass-webauthn-bridge";
     const REQUEST_TYPE = "PASSKEY_REQUEST";

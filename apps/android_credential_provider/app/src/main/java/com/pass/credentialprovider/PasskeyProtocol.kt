@@ -52,6 +52,17 @@ object PasskeyProtocol {
             .put("origin", origin).put("crossOrigin", false).toString().toByteArray()
     }
 
+    // 浏览器通过已校验的来源传入原始摘要，原始字节由调用方持有。
+    // 原生请求由本端生成客户端数据，返回的字节必须和签名使用的摘要一致。
+    private fun clientResponse(data: ByteArray, origin: String, supplied: ByteArray?): JSONObject {
+        if (supplied != null) {
+            require(supplied.size == 32) { "客户端哈希长度无效" }
+            if (origin.startsWith("https://")) return JSONObject()
+            require(MessageDigest.isEqual(supplied, sha(data))) { "客户端哈希与原生请求不符" }
+        }
+        return JSONObject().put("clientDataJSON", encode(data))
+    }
+
     fun create(request: JSONObject, origin: String, clientHash: ByteArray? = null): Pair<JSONObject, JSONObject> {
         val rp = request.getJSONObject("rp").getString("id").lowercase()
         require(rp.matches(Regex("[a-z0-9.-]+")) && !rp.contains("..")) { "RP 标识无效" }
@@ -69,8 +80,7 @@ object PasskeyProtocol {
         val authData = sha(rp.toByteArray()) + byteArrayOf(0x5d) + ByteArray(4) + ByteArray(16) +
             byteArrayOf(0, id.size.toByte()) + id + cose
         val client = client("webauthn.create", request.getString("challenge"), origin)
-        // 由系统给出的哈希用于后续断言；注册响应携带同源 clientData 供服务端校验。
-        require(clientHash == null || clientHash.size == 32) { "客户端哈希无效" }
+        val responseData = clientResponse(client, origin, clientHash)
         val attestation = byteArrayOf(0xa3.toByte()) + text("fmt") + text("none") +
             text("authData") + bytes(authData) + text("attStmt") + byteArrayOf(0xa0.toByte())
         val publicJwk = JSONObject().put("kty", "EC").put("crv", "P-256")
@@ -87,7 +97,7 @@ object PasskeyProtocol {
             .put("updatedAtMs", System.currentTimeMillis())
         val response = JSONObject().put("id", encode(id)).put("rawId", encode(id)).put("type", "public-key")
             .put("authenticatorAttachment", "platform")
-            .put("response", JSONObject().put("clientDataJSON", encode(client))
+            .put("response", responseData
                 .put("attestationObject", encode(attestation)).put("transports", JSONArray().put("internal").put("hybrid")))
             .put("clientExtensionResults", JSONObject().apply {
                 if (request.optJSONObject("extensions")?.optBoolean("credProps") == true)
@@ -104,8 +114,8 @@ object PasskeyProtocol {
             allowed.getJSONObject(it).getString("id") == record.getString("credentialIdB64u")
         }) { "凭据不属于本次请求" }
         val client = client("webauthn.get", request.getString("challenge"), origin)
+        val responseData = clientResponse(client, origin, clientHash)
         val hash = clientHash ?: sha(client)
-        require(hash.size == 32)
         // 同步型软件凭据使用零计数器，避免设备之间的递增计数造成误报。
         val authData = sha(rp.toByteArray()) + byteArrayOf(0x1d) + ByteArray(4)
         val jwk = record.getJSONObject("privateJwk")
@@ -119,7 +129,7 @@ object PasskeyProtocol {
         } finally { raw.fill(0) }
         return JSONObject().put("id", record.getString("credentialIdB64u")).put("rawId", record.getString("credentialIdB64u"))
             .put("type", "public-key").put("authenticatorAttachment", "platform")
-            .put("response", JSONObject().put("clientDataJSON", encode(client)).put("authenticatorData", encode(authData))
+            .put("response", responseData.put("authenticatorData", encode(authData))
                 .put("signature", encode(signature)).put("userHandle", record.getString("userHandleB64u")))
             .put("clientExtensionResults", JSONObject())
     }

@@ -75,12 +75,23 @@ export const findAccountByAnyId = (accounts, id) =>
       sameId(a?.accountId, id)
   );
 
+// 分页只限制可见节点数量，搜索、全选与排序始终基于完整集合。
+export const accountPage = (accounts, index) => {
+  const size = 100;
+  const pages = Math.ceil(accounts.length / size);
+  const page = Math.max(0, Math.min(index, pages - 1));
+  const start = page * size;
+  return { page, start, pages, rows: accounts.slice(start, start + size) };
+};
+
 export const sortAccountsList = (list, { mode = "default", regularOrderIds = [] } = {}) => {
   const arr = [...(list || [])];
   const cmp = (x, y) => String(x || "").localeCompare(String(y || ""), "en");
-  const regularOrder = new Map(
-    (regularOrderIds || []).map((id, index) => [String(id).toLowerCase(), index])
-  );
+  if (arr.length < 2) return arr;
+  const regularOrder = new Map();
+  if (mode === "default") {
+    (regularOrderIds || []).forEach((id, index) => regularOrder.set(String(id).toLowerCase(), index));
+  }
   arr.sort((a, b) => {
     if (mode === "usernameAZ") return cmp(a?.username, b?.username);
     if (mode === "siteAZ") return cmp((a?.sites || [])[0], (b?.sites || [])[0]);
@@ -174,7 +185,7 @@ export const filterAccountsByCriteria = (
       base = base.filter((a) => folderIdsOf(a).some((id) => id.toLowerCase() === fid));
     }
   }
-  return base.filter((a) => matchesSearchQuery(a, queryText, searchField));
+  return queryText ? base.filter((a) => matchesSearchQuery(a, queryText, searchField)) : base.slice();
 };
 
 export const isSidebarFilterActive = (filterTag = "", currentFilter = { type: "all" }) => {

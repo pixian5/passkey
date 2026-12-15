@@ -432,6 +432,7 @@ pub fn restore_sync_version(
         }),
         &settings.encryption_key,
     )?;
+    crate::sync::http::check_upload_size(wire.len(), fetched.max_body_bytes)?;
     let new_etag = put_sync_state(
         &settings.base_url,
         &settings.auth_token,

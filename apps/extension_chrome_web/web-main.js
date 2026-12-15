@@ -16,6 +16,8 @@ import {
   formatImportExportError,
   computeBundleImportStats,
 } from "./vault_import_export.js";
+import { createSyncCenter } from "./sync_center.js";
+import { accountPage } from "./vault_filters.js";
 import { APP_VERSION } from "./app_version.js";
 import { defaultAdapter } from "./adapter.js";
 import {
@@ -444,6 +446,7 @@ let biometricAutoTried = false;
 
 let state = createEmptyState();
 let lockState = createDefaultLockState();
+const syncCenter = createSyncCenter($("#syncCenter"), APP_VERSION);
 let activityTimer = null;
 let totpTimer = null;
 let autoSyncTimer = null;
@@ -663,12 +666,14 @@ const refreshSyncOutboxStatus = async () => {
   if (lockState.locked) {
     if (syncOutboxTimer) clearTimeout(syncOutboxTimer);
     syncOutboxTimer = null;
+    syncCenter.clear();
     if (els.syncOutboxPanel) els.syncOutboxPanel.hidden = true;
     return [];
   }
   try {
     const items = await invoke("get_sync_outbox_status");
     const list = Array.isArray(items) ? items : [];
+    syncCenter.updateQueue(list);
     if (els.syncOutboxPanel) els.syncOutboxPanel.hidden = list.length === 0;
     if (els.syncOutboxStatus) {
       els.syncOutboxStatus.textContent = summarizeOutboxQueue(list);
@@ -871,7 +876,7 @@ const openFolderSites = (folder) => {
   if (els.folderSitesInput) els.folderSitesInput.value = cfg.sitesText;
   if (els.folderAutoAdd) els.folderAutoAdd.checked = cfg.autoAdd;
   if (els.folderSitesModal) els.folderSitesModal.hidden = false;
-  setTimeout(() => els.folderSitesInput?.focus(), 50);
+  els.folderSitesInput?.focus();
 };
 
 const closeFolderSites = () => {
@@ -934,7 +939,7 @@ const openAccountFolderPicker = (accountsOrAccount) => {
     els.btnConfirmAccountFolder.textContent = "确定";
   }
   if (els.accountFolderModal) els.accountFolderModal.hidden = false;
-  setTimeout(() => els.accountFolderOptions?.querySelector("input")?.focus(), 50);
+  els.accountFolderOptions?.querySelector("input")?.focus();
 };
 
 const confirmAccountFolder = async () => {
@@ -1521,6 +1526,16 @@ const softDeleteAccounts = async (accounts) => {
   }
 };
 
+let pageIndex = 0;
+let pageScope = "";
+const changePage = (delta) => {
+  pageIndex += delta;
+  render();
+  els.accountRows.parentElement.scrollTop = 0;
+};
+$("#pagePrevious").addEventListener("click", () => changePage(-1));
+$("#pageNext").addEventListener("click", () => changePage(1));
+
 const render = () => {
   if (els.deviceName) els.deviceName.value = state.deviceName || "";
   if (els.deviceLabel) els.deviceLabel.textContent = state.deviceName ? `· ${state.deviceName}` : "";
@@ -1538,9 +1553,20 @@ const render = () => {
   const accounts = filteredAccounts();
   if (els.listEmpty) els.listEmpty.hidden = accounts.length > 0;
   if (!els.accountRows) return;
-  els.accountRows.innerHTML = "";
-
-  accounts.forEach((a) => {
+  const scope = JSON.stringify([filter.type, filter.id, query(), searchField(), els.sortMode?.value]);
+  if (pageScope !== scope) {
+    pageIndex = 0;
+    pageScope = scope;
+    els.accountRows.parentElement.scrollTop = 0;
+  }
+  const view = accountPage(accounts, pageIndex);
+  pageIndex = view.page;
+  $("#accountPager").hidden = view.pages <= 1;
+  $("#pageRange").textContent = (view.start + 1) + "–" + (view.start + view.rows.length) + " / " + accounts.length;
+  $("#pagePrevious").disabled = pageIndex === 0;
+  $("#pageNext").disabled = pageIndex >= view.pages - 1;
+  const fragment = document.createDocumentFragment();
+  view.rows.forEach((a) => {
     const key = accountKey(a);
     const recId = accountRecordId(a) || key;
     const pinned = isPinnedAccount(a);
@@ -1589,8 +1615,8 @@ const render = () => {
       // OTP handled by its own listener (must not open edit).
       if (t.closest(".row-otp")) return;
       // Selection modifiers take priority over copy/edit.
-      const orderedKeys = accounts.map(accountKey);
       if (e.shiftKey) {
+        const orderedKeys = accounts.map(accountKey);
         e.preventDefault();
         e.stopPropagation();
         selectAccountRange(key, orderedKeys);
@@ -1633,8 +1659,9 @@ const render = () => {
       });
     }
 
-    els.accountRows.appendChild(row);
+    fragment.appendChild(row);
   });
+  els.accountRows.replaceChildren(fragment);
 
   refreshTotpRows();
 };
@@ -1728,7 +1755,8 @@ const openEdit = (account = null) => {
     button.setAttribute("aria-label", title);
   });
   els.editModal.hidden = false;
-  setTimeout(() => els.sites?.focus(), 50);
+  // 弹窗已经可见，直接设置初始焦点，避免延迟回调把后续输入带回站点栏。
+  els.sites?.focus();
 };
 
 const closeEdit = () => {
@@ -1919,6 +1947,7 @@ const applyLockUi = () => {
   const canBiometric = Boolean(
     biometricAvailable && lockState.biometricReady && lockState.preferBiometrics
   );
+  if (locked) syncCenter.clear();
   if (els.lockOverlay) els.lockOverlay.hidden = !locked;
   if (els.appMain) els.appMain.style.visibility = locked ? "hidden" : "visible";
   if (els.btnUnlockBiometric) {
@@ -2176,6 +2205,7 @@ const runSyncMode = async (mode, { quiet = false, forceOutboxRetry = !quiet, res
         try { await invoke("set_ui_prefs", { prefs: collectUiPrefs() }); } catch (_) {}
       }
     } catch (err) {
+      syncCenter.record([{ source: preferred, ok: false }]);
       failures.push(`同步后台：${err}`);
     }
   } else for (const source of ordered) {
@@ -2199,12 +2229,14 @@ const runSyncMode = async (mode, { quiet = false, forceOutboxRetry = !quiet, res
         try { await invoke("set_ui_prefs", { prefs: collectUiPrefs() }); } catch (_) {}
       }
     } catch (err) {
+      syncCenter.record([{ source, ok: false }]);
       failures.push(`${source === "selfHosted" ? "自建服务器" : "WebDAV"}：${err}`);
       if (source === preferred) break;
     }
   }
   await refreshState();
   await refreshSyncOutboxStatus();
+  if (!lockState.locked) syncCenter.record(reports);
   if (failures.length) {
     throw new Error(`${failures.join("；")}。已完成 ${reports.length} 个来源`);
   }
@@ -2343,7 +2375,7 @@ const openNewFolderDialog = () => {
     if (els.btnCreateFolder) els.btnCreateFolder.textContent = cfg.submitText;
     openModal(els.folderModal);
     toastWarn("请输入文件夹名称");
-    setTimeout(() => els.newFolderName?.focus(), 50);
+    els.newFolderName?.focus();
   } catch (err) {
     toastError(`打开新建文件夹失败: ${err}`);
   }
@@ -2420,7 +2452,13 @@ document.addEventListener("click", (e) => {
   }
 });
 
-els.searchInput?.addEventListener("input", () => render());
+let searchTimer;
+els.searchInput?.addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  // 大库合并短时间的键入，避免逐键重建排序表。
+  if (state.activeAccounts.length >= 10000 && query()) searchTimer = setTimeout(render, 100);
+  else render();
+});
 els.searchField?.addEventListener("change", () => render());
 els.sortMode?.addEventListener("change", () => render());
 els.btnNew?.addEventListener("click", () => openEdit(null));
@@ -3378,6 +3416,7 @@ els.btnSyncPreview?.addEventListener("click", async () => {
       els.syncPreviewOut.hidden = false;
       els.syncPreviewOut.textContent = JSON.stringify(result.report || result, null, 2);
     }
+    syncCenter.record([result.report || result]);
     renderSyncDecisionSummary(result.report || result);
     renderSyncPreviewDiff(result.localPayload || buildLocalSyncPayload(), result.payload);
     toastSuccess(result.report?.message || "预览完成");

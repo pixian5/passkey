@@ -45,5 +45,8 @@ export function buildSyncOperationReport(input = {}) {
   if (input.revision != null && Number.isFinite(Number(input.revision))) {
     report.revision = Math.max(0, Math.trunc(Number(input.revision)));
   }
+  for (const field of ["payloadBytes", "maxBodyBytes"]) {
+    if (Number.isSafeInteger(input[field]) && input[field] > 0) report[field] = input[field];
+  }
   return report;
 }

@@ -64,6 +64,7 @@ playwright-report/
 *.profdata
 
 # Runtime data and process files
+/data/
 apps/pass-web/data/
 
 # 手动发布包与停服备份可能包含配置和生产数据

@@ -1,5 +1,5 @@
 (() => {
-  // ../../core/pass_core/js/sync_policy.js
+  // core/pass_core/js/sync_policy.js
   var ETLD2_SUFFIXES = [
     "com.cn",
     "net.cn",
@@ -32,7 +32,7 @@
   ];
   var SYNC_OUTBOX_MAX_DELAY_MS = 60 * 60 * 1e3;
 
-  // account_core.js
+  // apps/extension_shared/account_core.js
   var ETLD2_SUFFIXES2 = new Set(ETLD2_SUFFIXES);
   var DOMAIN_ALIAS_GROUPS = Object.freeze([
     Object.freeze({
@@ -139,7 +139,7 @@
     return value;
   }
 
-  // fill_chooser_filter.js
+  // apps/extension_shared/fill_chooser_filter.js
   function normalizeFillChooserQuery(value) {
     return String(value ?? "").trim().toLowerCase();
   }
@@ -150,7 +150,7 @@
     return accounts.filter((account) => normalizeFillChooserQuery(account?.username).includes(normalizedQuery));
   }
 
-  // credential_fill_core.js
+  // apps/extension_shared/credential_fill_core.js
   function fillCredentialFields({
     activeInput,
     username,
@@ -195,10 +195,10 @@
     };
   }
 
-  // extension_version.js
-  var PASS_EXTENSION_VERSION = "2.3.9";
+  // apps/extension_shared/extension_version.js
+  var PASS_EXTENSION_VERSION = "2.4.1";
 
-  // fill_chooser_activation.js
+  // apps/extension_shared/fill_chooser_activation.js
   var FILL_CHOOSER_ACTIVATION_DEDUPE_MS = 650;
   function claimFillChooserActivation(state, input, nowMs = Date.now()) {
     if (!state || !input) return false;
@@ -211,7 +211,7 @@
     return true;
   }
 
-  // floating_drag.js
+  // apps/extension_shared/floating_drag.js
   var FLOATING_DRAG_VIEWPORT_MARGIN_PX = 8;
   function clampFloatingPosition({
     left,
@@ -313,7 +313,7 @@
     };
   }
 
-  // page_ui_owner.js
+  // apps/extension_shared/page_ui_owner.js
   var PAGE_UI_PRIORITY_BASE = 1e3;
   var VERSION_PART_RADIX = 65536;
   function parseVersionPart(value) {
@@ -326,7 +326,7 @@
     return PAGE_UI_PRIORITY_BASE + (parseVersionPart(major) * VERSION_PART_RADIX + parseVersionPart(minor)) * VERSION_PART_RADIX + parseVersionPart(patch);
   }
 
-  // webauthn_client_data.js
+  // apps/extension_shared/webauthn_client_data.js
   function normalizeHttpOrigin(value) {
     const raw = String(value || "").trim();
     if (!raw || raw === "null") return "";
@@ -386,7 +386,7 @@
     };
   }
 
-  // content.js
+  // apps/extension_shared/content.js
   var PASS_LOGIN_COOLDOWN_MS = 5e3;
   var WEB_AUTHN_BRIDGE_SOURCE = "pass-webauthn-bridge";
   var WEB_AUTHN_REQUEST_TYPE = "PASSKEY_REQUEST";

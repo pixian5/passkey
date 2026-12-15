@@ -20,6 +20,20 @@ from pass_sync_server import AppConfig, PassSyncHTTPServer, SyncRequestHandler
 
 
 class ConcurrentHandler(SyncRequestHandler):
+    def handle_one_request(self) -> None:
+        # 测试客户端可能在前次响应完成后直接关闭长连接。只标记等待下一条请求时的断开。
+        previous_completed = getattr(self, "_completed", False)
+        self.raw_requestline = None
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            if not previous_completed or self.raw_requestline is not None:
+                raise
+            self.close_connection = True
+            print("PASS_TEST_CONNECTION_RESET phase=idle_after_response", flush=True)
+        else:
+            self._completed = True
+
     def do_GET(self) -> None:
         if self.path == "/v2/sync/state" and self.server.test_fault == "offline":
             self.close_connection = True

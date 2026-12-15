@@ -60,6 +60,7 @@ pub struct RemoteSnapshot {
     pub payload: Option<SyncPayload>,
     pub etag: Option<String>,
     pub encryption_matches: bool,
+    pub max_body_bytes: Option<usize>,
 }
 
 pub fn decode_remote_snapshot(
@@ -79,6 +80,7 @@ pub fn decode_remote_snapshot(
         payload: Some(extract_payload(&doc)?),
         etag,
         encryption_matches: wire_matches_current_key(body, key),
+        max_body_bytes: None,
     })
 }
 
@@ -93,6 +95,8 @@ fn classify_sync_error(error: &str) -> (&'static str, bool) {
         || text.contains("HTTP 428")
     {
         ("ETAG_CONFLICT", true)
+    } else if text.contains("HTTP 413") || text.contains("SYNC_PAYLOAD_TOO_LARGE") {
+        ("PAYLOAD_TOO_LARGE", false)
     } else if text.contains("HTTP 429") || text.contains("RATE_LIMIT") {
         ("RATE_LIMITED", true)
     } else if text.contains("HTTP 503") || text.contains("SERVER_BUSY") {
@@ -342,7 +346,8 @@ pub fn preview_sync(
     platform: &str,
 ) -> Result<(SyncReport, SyncPayload), String> {
     let mode = SyncMode::parse(&settings.mode);
-    let remote_opt = pull_remote(settings)?.payload;
+    let snapshot = pull_remote(settings)?;
+    let remote_opt = snapshot.payload;
     let local_count = visible_account_count(&local);
     let remote_count = remote_opt.as_ref().map(visible_account_count).unwrap_or(0);
     let (merged, report) = decide_merged(mode, local.clone(), remote_opt, device_name);
@@ -355,8 +360,17 @@ pub fn preview_sync(
     } else {
         format!("预览停止：安全检查未通过（{}）", report.reasons.join(", "))
     };
-    let _ = (device_name, platform);
     let mut result = report_base(mode, true, "selfHosted");
+    result.max_body_bytes = snapshot.max_body_bytes;
+    if report.safe {
+        result.payload_bytes = Some(
+            encrypt_bundle_document(
+                &build_bundle_document(&merged, device_name, platform),
+                &settings.encryption_key,
+            )?
+            .len(),
+        );
+    }
     result.ok = report.safe;
     result.message = message;
     result.set_safety(report.safe);
@@ -427,7 +441,7 @@ fn pull_remote(settings: &SyncSettings) -> Result<RemoteSnapshot, String> {
         return Err("请先配置同步服务器 URL（访问令牌与加密密钥可留空）".into());
     }
     let fetched = get_sync_state(&settings.base_url, &settings.auth_token)?;
-    decode_remote_snapshot(
+    let mut snapshot = decode_remote_snapshot(
         if fetched.empty {
             None
         } else {
@@ -436,7 +450,9 @@ fn pull_remote(settings: &SyncSettings) -> Result<RemoteSnapshot, String> {
         fetched.etag,
         &settings.encryption_key,
         &settings.previous_encryption_key,
-    )
+    )?;
+    snapshot.max_body_bytes = fetched.max_body_bytes;
+    Ok(snapshot)
 }
 
 /// Shared merge/safety/write loop for non-server transports such as WebDAV.
@@ -485,6 +501,7 @@ where
             payload: remote_opt,
             etag,
             encryption_matches,
+            max_body_bytes,
         } = match pull() {
             Ok(result) => result,
             Err(error) if last_applied.is_some() || retry_context.reconcile_remote => {
@@ -580,7 +597,10 @@ where
             &build_bundle_document(&to_store, device_name, platform),
             encryption_key,
         )?;
-        match push(&wire, etag.as_deref(), &idempotency_key) {
+        // 每次冲突重拉都会更新容量，检查的是实际加密后的字节。
+        let sent = super::http::check_upload_size(wire.len(), max_body_bytes)
+            .and_then(|_| push(&wire, etag.as_deref(), &idempotency_key));
+        match sent {
             Ok(new_etag) => {
                 let mut success = report_base(mode, false, source);
                 success.sync_session_id = sync_session_id.clone();
@@ -600,17 +620,25 @@ where
                 success.remote_pulled = true;
                 success.stage = "completed".into();
                 success.etag = Some(new_etag);
+                success.payload_bytes = Some(wire.len());
+                success.max_body_bytes = max_body_bytes;
                 return Ok((success, to_store));
             }
             Err(e) if e == "PRECONDITION_FAILED" && attempt < MAX_CONFLICT_RETRIES => continue,
             Err(e) => {
                 // 写请求可能已经提交，只是回执在网络中丢失。先读回远端，
                 // 若业务载荷已一致，就按成功收敛，避免重新加密后复用旧幂等键。
-                if let Ok(RemoteSnapshot {
+                let probe = if classify_sync_error(&e).0 == "PAYLOAD_TOO_LARGE" {
+                    None
+                } else {
+                    pull().ok()
+                };
+                if let Some(RemoteSnapshot {
                     payload: Some(remote),
                     etag: probe_etag,
                     encryption_matches,
-                }) = pull()
+                    ..
+                }) = probe
                 {
                     if encryption_matches && remote == to_store {
                         let mut success = report_base(mode, false, source);
@@ -646,6 +674,8 @@ where
                 failure.pending_retry = true;
                 failure.retryable = retryable;
                 failure.stage = "pushingRemote".into();
+                failure.payload_bytes = Some(wire.len());
+                failure.max_body_bytes = max_body_bytes;
                 failure.code = Some(code.into());
                 failure.etag = last_etag;
                 return Ok((failure, to_store));
@@ -695,6 +725,40 @@ mod tests {
     use super::*;
     use pass_merge::v2::{Folder, Passkey, PasswordAccount};
     use std::cell::RefCell;
+
+    #[test]
+    fn oversized_wire_pauses_before_transport_and_keeps_local_commit() {
+        let mut applied = false;
+        let (report, _) = run_sync_with_transport_context(
+            SyncMode::Merge,
+            SyncPayload::default(),
+            "测试设备",
+            "desktop",
+            "",
+            "selfHosted",
+            None,
+            || {
+                Ok(RemoteSnapshot {
+                    max_body_bytes: Some(1),
+                    ..Default::default()
+                })
+            },
+            |_| {
+                applied = true;
+                Ok(())
+            },
+            |_, _, _| panic!("超限不应上传"),
+        )
+        .unwrap();
+        assert!(applied && report.applied && report.pending_retry && !report.retryable);
+        assert_eq!(report.code.as_deref(), Some("PAYLOAD_TOO_LARGE"));
+        assert!(report.payload_bytes.unwrap() > report.max_body_bytes.unwrap());
+        assert_eq!(
+            classify_sync_error("HTTP 413"),
+            ("PAYLOAD_TOO_LARGE", false)
+        );
+        assert!(super::super::http::check_upload_size(1024, Some(1024)).is_ok());
+    }
 
     #[test]
     fn visible_account_count_excludes_permanent_deletion_tombstones() {
@@ -788,6 +852,7 @@ mod tests {
                     payload: Some(committed_payload.clone()),
                     etag: Some("etag-committed".into()),
                     encryption_matches: true,
+                    max_body_bytes: None,
                 })
             },
             |_| {
@@ -862,6 +927,7 @@ mod tests {
                         payload: Some(SyncPayload::default()),
                         etag: Some("etag-committed".into()),
                         encryption_matches: true,
+                        max_body_bytes: None,
                     })
                 }
             },
@@ -975,6 +1041,7 @@ mod tests {
                     }),
                     etag: Some(format!("etag-{}", pulls.borrow())),
                     encryption_matches: true,
+                    max_body_bytes: None,
                 })
             },
             |payload| {

@@ -317,6 +317,19 @@ button.icon-ghost:hover, button.icon-btn:hover { background: rgba(0,0,0,0.05); }
   min-height: 0;
   overflow: auto;
 }
+.account-pager:not([hidden]) {
+  position: sticky; top: 0; z-index: 2; display: flex; gap: 10px; align-items: center;
+  justify-content: space-between; padding: 6px 4px; background: var(--bg); font-size: 12px;
+}
+.sync-center {
+  display: grid; gap: 9px; padding: 12px; margin-bottom: 12px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--panel-bg); font-size: 13px; line-height: 1.5;
+}
+.sync-center [data-targets] { display: grid; gap: 10px; overflow-wrap: anywhere; }
+.sync-center progress { width: 100%; height: 8px; accent-color: var(--accent); }
+.sync-center .over-limit { accent-color: var(--danger); }
+.sync-center summary { cursor: pointer; }
+.sync-center ol { padding-left: 2em; max-height: 160px; overflow: auto; }
 .account-stack {
   display: flex;
   flex-direction: column;

@@ -42,6 +42,11 @@ pub struct SyncOperationReport {
     pub etag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<i64>,
+    /// 最终序列化的请求大小及目标公布的上限，仅记录数值。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<usize>,
 }
 
 impl Default for SyncOperationReport {
@@ -70,6 +75,8 @@ impl Default for SyncOperationReport {
             code: None,
             etag: None,
             revision: None,
+            payload_bytes: None,
+            max_body_bytes: None,
         }
     }
 }

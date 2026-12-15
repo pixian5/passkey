@@ -103,7 +103,15 @@ async function configure(page, name) {
 
 async function saveAccount(page, fields, create = false) {
   if (create) {
-    await page.locator("#btn-new").click();
+    // 在同一轮事件内切到用户名，覆盖旧版延迟聚焦把输入带回站点的竞态。
+    const focused = await page.locator("#btn-new").evaluate(async (button) => {
+      button.click();
+      document.querySelector("#username").focus();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return document.activeElement.id;
+    });
+    assert.equal(focused, "username", "新建账号时焦点被抢回站点栏");
+    console.log("PASS_WEB_EDITOR_FOCUS_OK");
   } else {
     const row = page.locator("#accountRows .account-row").filter({
       has: page.locator(".row-sites").filter({ hasText: site }),
@@ -113,6 +121,9 @@ async function saveAccount(page, fields, create = false) {
   const editor = page.locator("#editModal");
   for (const [field, value] of Object.entries(fields)) {
     await editor.locator("#" + field).fill(value);
+  }
+  for (const [field, value] of Object.entries(fields)) {
+    assert.ok(await editor.locator("#" + field).inputValue() === value, field + " 保存前回读不一致");
   }
   await clickCommand(page, "#btn-save-account", create ? "create_account" : "update_account");
   await editor.waitFor({ state: "hidden" });
@@ -218,6 +229,13 @@ try {
   const preview = await clickCommand(b, "#btn-sync-preview", "sync_preview");
   assert.equal(preview.report.ok, true);
   assert.equal(preview.report.dryRun, true);
+  assert.ok(preview.report.payloadBytes > 0);
+  assert.equal(preview.report.maxBodyBytes, 8 * 1024 * 1024);
+  await b.locator("#syncCenter progress").waitFor({ state: "visible" });
+  const [diagnostic] = await Promise.all([b.waitForEvent("download"), b.locator("#syncCenter [data-export]").click()]);
+  const data = await (await import("node:fs/promises")).readFile(await diagnostic.path(), "utf8");
+  assert.ok(JSON.parse(data).history.some((e) => e.preview && e.bytes > 0));
+  for (const privateValue of [token, key, site, syncUrl]) assert.ok(!data.includes(privateValue));
   assert.deepEqual(await readAccount(b), beforePreview, "预览意外改变本地");
   await b.locator("#syncPreviewDiff").waitFor({ state: "visible" });
   const previewText = await b.locator("#syncPreviewDiff").innerText();

@@ -1770,7 +1770,8 @@ async fn sync_webdav_now_mode(
 
 enum OutboxAttempt {
     Ready(SyncRetryContext),
-    Waiting(SyncOperationReport),
+    // 仅暂停或退避时分配完整报告，正常同步无需在栈上为整份报告预留空间。
+    Waiting(Box<SyncOperationReport>),
 }
 
 fn self_hosted_outbox_source_key(settings: &SyncSettings) -> Result<String, String> {
@@ -1824,7 +1825,7 @@ fn prepare_outbox_attempt(
         },
         local_accounts: visible_account_count(local),
         pending_retry: true,
-        retryable: true,
+        retryable: !paused,
         stage: if paused { "paused" } else { "waitingRetry" }.into(),
         source: source.into(),
         sync_session_id: item.sync_session_id.clone(),
@@ -1839,7 +1840,7 @@ fn prepare_outbox_attempt(
         ),
         ..Default::default()
     };
-    Ok(OutboxAttempt::Waiting(report))
+    Ok(OutboxAttempt::Waiting(Box::new(report)))
 }
 
 #[tauri::command]
@@ -4717,6 +4718,51 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_outbox_report_keeps_wire_shape_and_resumes_manually() {
+        let dir = std::env::temp_dir().join(format!("pass-paused-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = "server|https://sync.example";
+        let local = SyncPayload::default();
+        let context = outbox::new_context(&local, SyncMode::Merge);
+        outbox::record_failure(
+            &dir,
+            source,
+            &local,
+            &context,
+            None,
+            None,
+            "SYNC_PAYLOAD_TOO_LARGE",
+        )
+        .unwrap();
+        // 与命令处理器相同的序列化方式，确保等待报告仍能直接被共享页面读取。
+        let attempt = |manual| {
+            prepare_outbox_attempt(
+                &dir,
+                source,
+                &local,
+                SyncMode::Merge,
+                "selfHosted",
+                manual,
+                manual,
+            )
+            .unwrap()
+        };
+        let OutboxAttempt::Waiting(report) = attempt(false) else {
+            panic!("超限后不应自动重试");
+        };
+        let result = serde_json::json!({ "report": report });
+        assert_eq!(result["report"]["stage"], "paused");
+        assert_eq!(result["report"]["code"], "RETRY_PAUSED");
+        assert_eq!(result["report"]["pendingRetry"], true);
+        assert_eq!(result["report"]["retryable"], false);
+        let OutboxAttempt::Ready(retry) = attempt(true) else {
+            panic!("手动补偿应恢复原任务");
+        };
+        assert_eq!(retry.operation_id, context.operation_id);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn outbox_retry_restores_mode_only_for_an_unchanged_explicit_resume() {

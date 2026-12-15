@@ -100,6 +100,7 @@ pub fn get(
     let status = response.status();
     if status == StatusCode::NOT_FOUND {
         return Ok(FetchResult {
+            max_body_bytes: None,
             body: None,
             etag: None,
             empty: true,
@@ -122,6 +123,7 @@ pub fn get(
         .map_err(|e| format!("读取 WebDAV 响应失败: {e}"))?
         .to_vec();
     Ok(FetchResult {
+        max_body_bytes: None,
         empty: bytes.is_empty(),
         body: (!bytes.is_empty()).then_some(bytes),
         etag,

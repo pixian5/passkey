@@ -107,7 +107,9 @@ class PassCredentialSettingsActivity : Activity() {
         status.text = "正在处理…"
         for (index in 0 until root.childCount) if (root.getChildAt(index) is Button) root.getChildAt(index).isEnabled = false
         executor.execute {
-            try { task() } catch (_: Exception) {
+            try { task() } catch (error: SyncCapacityException) {
+                runOnUiThread { status.text = error.message }
+            } catch (_: Exception) {
                 runOnUiThread { status.text = "操作失败，请核对主密码、同步密钥和文件格式。" }
             } finally {
                 runOnUiThread {
