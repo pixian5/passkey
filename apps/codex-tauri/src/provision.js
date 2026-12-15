@@ -167,7 +167,8 @@ export const formatLocalSnapshotLabel = (snapshot, formatMs = formatTimeMs) => {
   const accounts = snapshot.accounts ?? 0;
   const folders = snapshot.folders ?? 0;
   const passkeys = snapshot.passkeys ?? 0;
-  return `${reason} · ${createdAt} · 账号 ${accounts} · 文件夹 ${folders} · 通行密钥 ${passkeys}`;
+  const unavailable = snapshot.unavailableReason ? ` · 不可用：${snapshot.unavailableReason}` : "";
+  return `${reason} · ${createdAt} · 账号 ${accounts} · 文件夹 ${folders} · 通行密钥 ${passkeys}${unavailable}`;
 };
 
 /**

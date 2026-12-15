@@ -169,7 +169,7 @@ fn encrypt_with_aad(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>,
 
 fn decrypt_with_aad(key: &[u8; 32], aad: &[u8], raw: &[u8]) -> Result<Vec<u8>, String> {
     if raw.len() < 28 {
-        return Err("Web 历史密文损坏".into());
+        return Err("密文被截断".into());
     }
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
     cipher
@@ -180,7 +180,7 @@ fn decrypt_with_aad(key: &[u8; 32], aad: &[u8], raw: &[u8]) -> Result<Vec<u8>, S
                 aad,
             },
         )
-        .map_err(|_| "Web 历史解密失败".to_string())
+        .map_err(|_| "密文认证失败".to_string())
 }
 
 fn entry_dir(data_dir: &Path) -> PathBuf {
@@ -243,12 +243,58 @@ fn read_bytes(
 ) -> Result<Vec<u8>, String> {
     let file_name = entry_file_name(payload_id)?;
     let path = entry_dir(data_dir).join(file_name);
-    let raw = fs::read(&path).map_err(|e| format!("读取 Web 历史快照失败：{e}"))?;
+    let raw = fs::read(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "文件缺失",
+        std::io::ErrorKind::PermissionDenied => "没有文件读取权限",
+        _ => "文件读取失败",
+    })?;
     decrypt_with_aad(key, aad, &raw)
 }
 
 fn delta_aad(id: &str, base: &str) -> Vec<u8> {
     format!("pass.web.history-delta.v1:{id}:{base}").into_bytes()
+}
+
+/// 仅在打开列表时校验所需的密文。共享恢复点只读一次，结果只保留长度或错误。
+pub fn unavailable<'a>(
+    data_dir: &Path,
+    key: &[u8; 32],
+    index: &'a HistoryIndex,
+    ids: impl Iterator<Item = &'a str>,
+) -> BTreeMap<&'a str, String> {
+    let started = std::time::Instant::now();
+    let mut checkpoints = BTreeMap::new();
+    let mut failures = BTreeMap::new();
+    let ids = ids.collect::<BTreeSet<_>>();
+    for &id in &ids {
+        let base = index.bases.get(id).map_or(id, String::as_str);
+        let checked = checkpoints.entry(base).or_insert_with(|| {
+            read_bytes(data_dir, key, base, &entry_aad(base)).map(|bytes| bytes.len())
+        });
+        let reason = match checked {
+            Err(error) => Some(format!("完整恢复点{error}")),
+            Ok(_) if id == base => None,
+            Ok(len) => match read_bytes(data_dir, key, id, &delta_aad(id, base)) {
+                Err(error) => Some(format!("增量{error}")),
+                Ok(patch) if !crate::history_delta::valid_ranges(*len, &patch) => {
+                    Some("增量区间无效".into())
+                }
+                Ok(_) => None,
+            },
+        };
+        if let Some(reason) = reason {
+            failures.insert(id, reason);
+        }
+    }
+    eprintln!(
+        "[Pass v{}] history_checked records={} checkpoints={} unavailable={} elapsed_ms={}",
+        env!("CARGO_PKG_VERSION"),
+        ids.len(),
+        checkpoints.len(),
+        failures.len(),
+        started.elapsed().as_millis()
+    );
+    failures
 }
 
 pub fn read_payload(
@@ -264,7 +310,8 @@ pub fn read_payload(
             .map_err(|e| format!("读取历史完整恢复点失败：{e}"))?;
         crate::history_delta::apply(&original, &patch).ok_or("历史增量区间无效")?
     } else {
-        read_bytes(data_dir, key, payload_id, &entry_aad(payload_id))?
+        read_bytes(data_dir, key, payload_id, &entry_aad(payload_id))
+            .map_err(|e| format!("读取历史完整恢复点失败：{e}"))?
     };
     serde_json::from_slice(&plain).map_err(|e| format!("解析 Web 历史快照失败：{e}"))
 }
@@ -278,12 +325,15 @@ pub fn write_history(
 ) -> Result<String, String> {
     let id = Uuid::new_v4().to_string();
     let started = std::time::Instant::now();
+    let mut profile = crate::WriteProfile::start();
     let raw = serde_json::to_vec(payload).map_err(|e| format!("序列化 Web 历史快照失败：{e}"))?;
+    profile.mark("history_serialize");
     let mut delta = None;
     if let Some((base, count)) = &index.checkpoint {
         if *count < CHECKPOINT_INTERVAL {
             match read_bytes(data_dir, key, base, &entry_aad(base)) {
                 Ok(original) => {
+                    profile.mark("checkpoint_read_decrypt");
                     // 库大幅缩小时释放过大的旧基准，避免单个增量长期占用整个预算。
                     if original.len() <= raw.len() + raw.len() / 2 {
                         if let Some(patch) = crate::history_delta::encode(&original, &raw) {
@@ -300,12 +350,16 @@ pub fn write_history(
             }
         }
     }
+    profile.mark("encode");
     let (aad, bytes) = match &delta {
         Some((base, _, patch)) => (delta_aad(&id, base), patch),
         None => (entry_aad(&id), &raw),
     };
     let encrypted = encrypt_with_aad(key, &aad, bytes)?;
+    profile.mark("history_encrypt");
     crate::write_private_atomic(&entry_dir(data_dir), &entry_file_name(&id)?, &encrypted)?;
+    profile.mark("history_replace");
+    profile.log("history");
     #[cfg(test)]
     crate::history_tests::interrupt(if delta.is_some() { "delta" } else { "full" });
     eprintln!(
@@ -369,6 +423,24 @@ pub fn enforce_disk_budget(data_dir: &Path, index: &mut HistoryIndex) -> Result<
 pub(super) fn prune(data_dir: &Path, index: &mut HistoryIndex, maximum: u64) -> Result<(), String> {
     let mut evicted = 0;
     let mut sizes = BTreeMap::new();
+    // Windows 的目录枚举已带文件大小。只在本次核算中复用，缺项和链接仍按原路径核实。
+    #[cfg(windows)]
+    if let Ok(entries) = fs::read_dir(entry_dir(data_dir)) {
+        let live = index.live_payload_ids();
+        for entry in entries.flatten() {
+            let filename = entry.file_name();
+            let Some(id) = filename.to_str().and_then(|name| name.strip_suffix(".enc")) else {
+                continue;
+            };
+            if live.contains(id) {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        sizes.insert(id.to_owned(), Ok(meta.len()));
+                    }
+                }
+            }
+        }
+    }
     loop {
         let direct = index.direct_ids();
         index.bases.retain(|id, _| direct.contains(id));

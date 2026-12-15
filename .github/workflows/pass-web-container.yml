@@ -3,18 +3,6 @@ name: Pass Web Container
 on:
   push:
     branches: [master]
-    paths:
-      - .github/workflows/pass-web-container.yml
-      - .github/workflows/deploy-development.yml
-      - VERSION
-      - apps/pass-web/**
-      - apps/sync_server_ubuntu/**
-      - apps/codex-tauri/**
-      - core/pass_core/**
-      - scripts/test_pass_web_*
-      - apps/extension_chrome_web/**
-      - apps/extension_shared/**
-      - .dockerignore
   pull_request:
     paths:
       - .github/workflows/pass-web-container.yml

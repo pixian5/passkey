@@ -124,10 +124,23 @@ test("formatOperationHistoryRow renders safe HTML row for undo/redo stacks", () 
   assert.ok(undoHtml.includes("2026-01-01 12:00:00"));
 
   const redoHtml = formatOperationHistoryRow(
-    { title: "重命名文件夹", stack: "redo", createdAtMs: 12345 },
+    { title: "重命名文件夹", stack: "redo", createdAtMs: 12345, id: "redo-1", restoreAvailable: true },
     dummyFormatTime
   );
   assert.ok(redoHtml.includes("可重做"));
+  assert.match(redoHtml, /data-restore-history-id="redo-1"/);
+
+  const unsupportedHtml = formatOperationHistoryRow(
+    { title: "桌面历史", stack: "undo", createdAtMs: 12345, id: "native-1" },
+    dummyFormatTime
+  );
+  assert.doesNotMatch(unsupportedHtml, /data-restore-history-id/);
+
+  const unavailableHtml = formatOperationHistoryRow(
+    { title: "损坏记录", stack: "undo", createdAtMs: 12345, id: "broken-1", restoreAvailable: true, unavailableReason: "密文损坏" },
+    dummyFormatTime
+  );
+  assert.doesNotMatch(unavailableHtml, /data-restore-history-id/);
 });
 
 test("formatLockStatusText renders policies and biometric hints accurately", () => {

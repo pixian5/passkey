@@ -1942,6 +1942,35 @@ const closeHistory = () => {
   if (els.historyModal) els.historyModal.hidden = true;
 };
 
+// 历史记录恢复仅由 Pass Web 后端明确开放，恢复前展示与安全快照相同的危险操作确认。
+els.historyList?.addEventListener("click", async (event) => {
+  const button = event.target?.closest?.("[data-restore-history-id]");
+  if (!button || button.disabled) return;
+  const historyId = button.dataset.restoreHistoryId;
+  const label = `操作历史：${button.closest(".history-row")?.querySelector(".history-row-title")?.textContent || "本地操作"}`;
+  if (!(await requestActionConfirmation({
+    title: "从操作历史恢复",
+    message: `${label}\n\n恢复后会替换当前 vault；当前数据会先自动备份。`,
+    confirmText: "恢复历史记录",
+    danger: true,
+  }))) return;
+
+  const restore = setButtonBusy(button, "正在恢复…");
+  try {
+    const msg = await invoke("restore_local_snapshot", {
+      historyId,
+      expectedRevision: state.businessRevision,
+    });
+    await refreshState();
+    await refreshOperationHistory();
+    toastSuccess(commandMessage(msg, "已从操作历史恢复"));
+  } catch (err) {
+    toastError(`恢复操作历史失败：${err}`);
+  } finally {
+    restore();
+  }
+});
+
 const applyLockUi = () => {
   const locked = Boolean(lockState.enabled && lockState.locked);
   const canBiometric = Boolean(
@@ -3556,6 +3585,8 @@ const loadLocalSnapshots = async () => {
         button.className = "version-row local-snapshot-action";
         const label = formatLocalSnapshotLabel(snapshot);
         button.textContent = label;
+        button.disabled = Boolean(snapshot.unavailableReason);
+        if (snapshot.unavailableReason) button.title = `快照无法恢复：${snapshot.unavailableReason}`;
         button.addEventListener("click", async () => {
           const warning = formatLocalSnapshotRestoreWarning(label);
           if (!(await requestActionConfirmation(warning))) return;

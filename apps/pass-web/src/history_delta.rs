@@ -31,21 +31,47 @@ fn resync(old: &[u8], new: &[u8]) -> Option<(usize, usize)> {
     best
 }
 
+// 大库单条编辑时，大部分内容不变。整块比较后只在边界逐字节定位，编码结果不变。
+fn common_edge(a: &[u8], b: &[u8], suffix: bool) -> usize {
+    const BLOCK: usize = 256;
+    let blocks = if suffix {
+        a.rchunks_exact(BLOCK)
+            .zip(b.rchunks_exact(BLOCK))
+            .take_while(|(x, y)| x == y)
+            .count()
+    } else {
+        a.chunks(BLOCK)
+            .zip(b.chunks(BLOCK))
+            .take_while(|(x, y)| x.len() == BLOCK && x == y)
+            .count()
+    };
+    let n = blocks * BLOCK;
+    n + if suffix {
+        a[..a.len() - n]
+            .iter()
+            .rev()
+            .zip(b[..b.len() - n].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count()
+    } else {
+        a[n..]
+            .iter()
+            .zip(&b[n..])
+            .take_while(|(x, y)| x == y)
+            .count()
+    }
+}
+
 pub(super) fn encode(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
     let mut patch = Vec::new();
-    let suffix = base
-        .iter()
-        .rev()
-        .zip(target.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
+    let suffix = common_edge(base, target, true);
     let (mut old, mut new) = (
         &base[..base.len() - suffix],
         &target[..target.len() - suffix],
     );
     // 分段数也有上限，防止大量离散修改造成过多扫描。
     for _ in 0..256 {
-        let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let same = common_edge(old, new, false);
         old = &old[same..];
         new = &new[same..];
         if old.is_empty() && new.is_empty() {
@@ -73,19 +99,38 @@ fn number(bytes: &mut &[u8]) -> Option<usize> {
     usize::try_from(value).ok()
 }
 
-pub(super) fn apply(base: &[u8], mut patch: &[u8]) -> Option<Vec<u8>> {
-    // 只允许向前的不重叠区间，输出不会超过基准与增量长度之和。
-    let mut out = Vec::with_capacity(base.len().checked_add(patch.len())?);
+// 预检与恢复共用区间规则。预检只需要基准长度，避免为每份增量重建一次完整大库。
+fn visit_ranges(
+    base_len: usize,
+    mut patch: &[u8],
+    mut emit: impl FnMut(std::ops::Range<usize>, &[u8]),
+) -> Option<()> {
     let mut cursor = 0;
     while !patch.is_empty() {
         let start = number(&mut patch)?;
         let remove = number(&mut patch)?;
         let insert = number(&mut patch)?;
-        out.extend_from_slice(base.get(cursor..start)?);
-        cursor = start.checked_add(remove)?;
-        out.extend_from_slice(patch.get(..insert)?);
+        let end = start.checked_add(remove)?;
+        if start < cursor || end > base_len {
+            return None;
+        }
+        emit(cursor..start, patch.get(..insert)?);
+        cursor = end;
         patch = &patch[insert..];
     }
-    out.extend_from_slice(base.get(cursor..)?);
+    emit(cursor..base_len, &[]);
+    Some(())
+}
+
+pub(super) fn valid_ranges(base_len: usize, patch: &[u8]) -> bool {
+    visit_ranges(base_len, patch, |_, _| {}).is_some()
+}
+
+pub(super) fn apply(base: &[u8], patch: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(base.len().checked_add(patch.len())?);
+    visit_ranges(base.len(), patch, |range, insert| {
+        out.extend_from_slice(&base[range]);
+        out.extend_from_slice(insert);
+    })?;
     Some(out)
 }

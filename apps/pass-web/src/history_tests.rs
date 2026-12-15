@@ -139,6 +139,21 @@ fn bad_dependencies_do_not_commit_or_poison_the_next_checkpoint() {
             }
             let error = run_local_command(&mut v, "undo_last_operation", json!({})).unwrap_err();
             assert!(error.contains(kind), "{error}");
+            let expected_reason = match bytes {
+                None => "缺失",
+                Some(b) if b.len() < 28 => "截断",
+                _ => "认证失败",
+            };
+            for command in ["get_operation_history", "list_local_snapshots"] {
+                let rows = run_local_command(&mut v, command, json!({})).unwrap();
+                let reason = rows[0]["unavailableReason"].as_str().unwrap();
+                assert!(
+                    reason.contains(kind) && reason.contains(expected_reason),
+                    "{reason}"
+                );
+                assert_eq!(rows[1]["unavailableReason"].is_null(), id == delta);
+                assert!(!rows.to_string().contains(base));
+            }
             assert_eq!(v.payload(), expected);
             assert_eq!(v.history_index, old);
             assert_eq!(fs::read(dir.join(VAULT_FILE)).unwrap(), main);
@@ -154,6 +169,145 @@ fn bad_dependencies_do_not_commit_or_poison_the_next_checkpoint() {
     assert_eq!(v.payload(), expected);
     drop(v);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn damaged_group_does_not_block_explicit_restore_of_an_older_delta() {
+    let dir = directory();
+    let mut v = Vault::open(dir.clone()).unwrap();
+    v.apply_payload(fixture());
+    for n in 1..=40 {
+        edit(&mut v, n);
+    }
+    let latest = v.payload();
+    let old_index = v.history_index.clone();
+    let older = &old_index.undo[19];
+    let broken = &old_index.undo[20];
+    let base = dir
+        .join("history")
+        .join(format!("{}.enc", broken.payload_id));
+    let saved = fs::read(&base).unwrap();
+    fs::write(&base, b"short").unwrap();
+    let main = fs::read(dir.join(VAULT_FILE)).unwrap();
+    let rev = v.data.business_revision;
+    let rows = run_local_command(&mut v, "get_operation_history", json!({})).unwrap();
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| !x["unavailableReason"].is_null())
+            .count(),
+        20
+    );
+    assert_eq!(rows[20]["id"], older.id);
+    assert!(rows[20]["unavailableReason"].is_null());
+    assert!(rows[20]["restoreAvailable"].as_bool().unwrap());
+    assert!(!rows[0]["restoreAvailable"].as_bool().unwrap());
+    let snapshots = run_local_command(&mut v, "list_local_snapshots", json!({})).unwrap();
+    assert!(snapshots
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|x| !x["unavailableReason"].is_null()));
+    for args in [
+        json!({"historyId":broken.id}),
+        json!({"historyId":older.id, "expectedRevision":rev-1}),
+        json!({"historyId":older.id, "snapshotId":old_index.snapshots[0].id}),
+        json!({"historyId":older.payload_id}),
+    ] {
+        assert!(run_local_command(&mut v, "restore_local_snapshot", args).is_err());
+    }
+    assert_eq!(v.history_index, old_index);
+    assert_eq!(v.payload(), latest);
+    assert_eq!(fs::read(dir.join(VAULT_FILE)).unwrap(), main);
+    let restored = run_local_command(
+        &mut v,
+        "restore_local_snapshot",
+        json!({"historyId":older.id, "expectedRevision":rev}),
+    )
+    .unwrap();
+    assert!(restored["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("已恢复操作历史记录："));
+    assert_eq!(
+        v.history_index.undo.last().unwrap().title,
+        "恢复操作历史前自动备份"
+    );
+    assert_eq!(v.data.accounts[0].note, "edit-19");
+    assert_eq!(fs::read(&base).unwrap(), b"short");
+    drop(v);
+    let mut v = Vault::open(dir.clone()).unwrap();
+    run_local_command(&mut v, "undo_last_operation", json!({})).unwrap();
+    assert_eq!(v.payload(), latest);
+    fs::write(base, saved).unwrap();
+    let rows = run_local_command(&mut v, "get_operation_history", json!({})).unwrap();
+    assert!(rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|x| x["unavailableReason"].is_null()));
+    drop(v);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rollback_preserves_every_field_and_failed_save_restores_commit_metadata() {
+    let dir = directory();
+    let mut v = Vault::open(dir.clone()).unwrap();
+    v.apply_payload(fixture());
+    edit(&mut v, 1);
+    let before = serde_json::to_vec(&v.data).unwrap();
+    let epoch = v.state_epoch;
+    let index = v.history_index.clone();
+    let marker = dir.join(LOCK_TRANSACTION_FILE);
+    fs::write(&marker, b"blocked").unwrap();
+    v.history_index.snapshots.clear();
+    assert!(v.save().is_err());
+    assert_eq!(serde_json::to_vec(&v.data).unwrap(), before);
+    v.history_index = index.clone();
+    let args = json!({"id":"id-0", "input":{"sites":["changed.invalid"],"note":"new"}});
+    assert!(run_local_command(&mut v, "update_account", args).is_err());
+    assert_eq!(v.state_epoch, epoch);
+    assert_eq!(v.history_index, index);
+    assert_eq!(serde_json::to_vec(&v.data).unwrap(), before);
+    assert!(v.revision_basis.is_none() && v.staged_history.is_empty());
+    fs::remove_file(marker).unwrap();
+    drop(v);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn delta_block_edges_and_preflight_match_reconstruction() {
+    for size in [255, 256, 257, 511, 512, 513, 4096] {
+        let original = vec![1u8; size];
+        for offset in [0, 1, 254, 255, 256, 257, size / 2, size - 1, size] {
+            if offset > size {
+                continue;
+            }
+            let mut edited = original.clone();
+            edited.insert(offset, 9);
+            let patch = history_delta::encode(&original, &edited).unwrap();
+            assert!(history_delta::valid_ranges(size, &patch));
+            assert_eq!(history_delta::apply(&original, &patch).unwrap(), edited);
+            assert!(!history_delta::valid_ranges(
+                size,
+                &patch[..patch.len() - 1]
+            ));
+        }
+    }
+    for numbers in [
+        vec![1u64, 3, 0, 2, 1, 0],
+        vec![9, 2, 0],
+        vec![u64::MAX, 1, 0],
+    ] {
+        let patch = numbers
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(!history_delta::valid_ranges(10, &patch));
+        assert!(history_delta::apply(&[0; 10], &patch).is_none());
+    }
 }
 
 #[test]
@@ -193,12 +347,20 @@ fn one_hundred_undo_and_redo_after_restart_and_snapshot_branch() {
         &snap.payload_id,
     )
     .unwrap();
-    run_local_command(
+    let restored = run_local_command(
         &mut v,
         "restore_local_snapshot",
         json!({"snapshotId":snap.id}),
     )
     .unwrap();
+    assert!(restored["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("已恢复本地安全快照："));
+    assert_eq!(
+        v.history_index.undo.last().unwrap().title,
+        "恢复本地安全快照前自动备份"
+    );
     assert_eq!(v.payload(), expected);
     edit(&mut v, 200);
     run_local_command(&mut v, "undo_last_operation", json!({})).unwrap();

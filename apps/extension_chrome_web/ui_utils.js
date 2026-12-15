@@ -123,10 +123,15 @@ export const computeUndoRedoButtonState = (status, type = "undo") => ({
 });
 
 export const formatOperationHistoryRow = (entry, formatTimeFn = formatTime) => {
-  const stateLabel = entry?.stack === "redo" ? "可重做" : "可撤销";
+  const issue = String(entry?.unavailableReason || "").trim();
+  const stateLabel = issue ? "不可用 · " + escapeHtml(issue) : entry?.stack === "redo" ? "可重做" : "可撤销";
   const title = escapeHtml(entry?.title || "本地操作");
   const time = escapeHtml(formatTimeFn(entry?.createdAtMs));
-  return `<div class="history-row-head"><span class="history-row-title">${title}</span><span class="history-row-meta">${stateLabel}</span></div><div class="history-row-meta">${time}</div>`;
+  // 仅在后端明确支持按历史记录恢复时显示入口，避免桌面和扩展出现无效按钮。
+  const restore = !issue && entry?.restoreAvailable === true && entry?.id
+    ? `<button type="button" data-restore-history-id="${escapeHtml(entry.id)}">从此记录恢复</button>`
+    : "";
+  return `<div class="history-row-head"><span class="history-row-title">${title}</span><span class="history-row-meta">${stateLabel}</span></div><div class="history-row-meta">${time}</div>${restore}`;
 };
 
 export const formatOperationHistoryEmptyHtml = (error = null) => {

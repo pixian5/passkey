@@ -10,6 +10,8 @@ mod static_assets;
 use static_assets::*;
 mod history_delta;
 mod history_store;
+mod write_profile;
+use write_profile::WriteProfile;
 #[cfg(test)]
 mod history_tests;
 mod http_security;
@@ -165,6 +167,7 @@ struct LocalSnapshot {
 #[serde(rename_all = "camelCase")]
 struct LocalSnapshotSummary {
     id: String,
+    unavailable_reason: Option<String>,
     created_at_ms: i64,
     reason: String,
     accounts: usize,
@@ -338,7 +341,7 @@ fn default_background_lock_delay() -> u32 {
 struct StagedHistoryBegin {
     title: String,
     created_at_ms: i64,
-    payload: SyncPayload,
+    payload: Arc<SyncPayload>,
 }
 
 #[derive(Clone)]
@@ -357,7 +360,7 @@ struct Vault {
     /// until the owning thread has performed its final compare-and-swap.
     defer_persist: bool,
     /// 本地命令期间以业务集合为版本依据，设置保存不使账号表单失效。
-    revision_basis: Option<(i64, SyncPayload)>,
+    revision_basis: Option<(i64, Arc<SyncPayload>)>,
     /// 任意持久化或锁状态变化都会递增，拒绝锁外密码计算返回的过期结果。
     state_epoch: u64,
 }
@@ -402,6 +405,8 @@ struct UndoStatus {
 #[serde(rename_all = "camelCase")]
 struct HistorySummary {
     id: String,
+    unavailable_reason: Option<String>,
+    restore_available: bool,
     title: String,
     created_at_ms: i64,
     stack: String,
@@ -597,7 +602,8 @@ impl Vault {
         normalize_order_state(&mut vault.data);
         if !path.exists() || migrated_history || needs_index_commit {
             if path.exists() {
-                vault.revision_basis = Some((vault.data.business_revision, vault.payload()));
+                vault.revision_basis =
+                    Some((vault.data.business_revision, Arc::new(vault.payload())));
             }
             vault.save()?;
             vault.revision_basis = None;
@@ -620,14 +626,16 @@ impl Vault {
                 ));
             }
         }
+        let mut profile = WriteProfile::start();
         let next_revision = match &self.revision_basis {
-            Some((revision, payload)) => revision + i64::from(*payload != self.payload()),
+            Some((revision, payload)) => revision + i64::from(!self.data.matches_payload(payload)),
             None => self.data.business_revision + 1,
         };
         let key = self
             .key
             .as_ref()
             .ok_or_else(|| "应用已锁定，无法写入 Web vault".to_string())?;
+        profile.mark("revision");
         let mut next_index = self.history_index.clone();
         for item in &self.staged_history {
             history_store::record_begin(
@@ -639,19 +647,29 @@ impl Vault {
                 &item.payload,
             )?;
         }
+        profile.mark("history");
         history_store::enforce_disk_budget(&self.dir, &mut next_index)?;
-        let mut next_data = self.data.clone();
-        next_data.business_revision = next_revision;
-        next_data.history_index = Some(next_index.clone());
-        save_data(&self.dir, key, &next_data)?;
+        profile.mark("budget");
+        // 调用方独占保险库，只临时交换待提交的两个字段，失败时原样放回。
+        let previous_revision = std::mem::replace(&mut self.data.business_revision, next_revision);
+        let previous_index = self.data.history_index.replace(next_index.clone());
+        profile.mark("prepare");
+        if let Err(error) = save_data(&self.dir, key, &self.data) {
+            self.data.business_revision = previous_revision;
+            self.data.history_index = previous_index;
+            return Err(error);
+        }
+        profile.mark("commit");
         #[cfg(test)]
         history_tests::interrupt("committed");
         // 主库原子替换成功后才能发布新索引、清空暂存和回收旧载荷。
-        self.data = next_data;
         self.history_index = next_index;
         self.staged_history.clear();
         self.state_epoch = self.state_epoch.wrapping_add(1);
+        profile.mark("publish");
         history_store::gc_unreferenced_files(&self.dir, &self.history_index);
+        profile.mark("gc");
+        profile.log("save");
         Ok(())
     }
     fn commit_lock_configuration(&mut self, password: Option<&str>) -> Result<(), String> {
@@ -767,16 +785,7 @@ impl Vault {
         }
     }
     fn apply_payload(&mut self, payload: SyncPayload) {
-        self.data.accounts = payload.accounts;
-        self.data.folders = payload.folders;
-        self.data.passkeys = payload.passkeys;
-        self.data.all_regular_account_ids = payload.all_regular_account_ids;
-        self.data.all_regular_order_updated_at_ms = payload.all_regular_order_updated_at_ms;
-        self.data.all_regular_order_updated_device_name =
-            payload.all_regular_order_updated_device_name;
-        self.data.folder_order_ids = payload.folder_order_ids;
-        self.data.folder_order_updated_at_ms = payload.folder_order_updated_at_ms;
-        self.data.folder_order_updated_device_name = payload.folder_order_updated_device_name;
+        self.data.replace_payload(payload);
         ensure_fixed_folder(&mut self.data);
         normalize_order_state(&mut self.data);
     }
@@ -842,11 +851,69 @@ impl Vault {
         })
     }
     fn begin(&mut self, title: &str) {
+        // 本地命令通常先记历史再修改，复用回滚副本。若已修改过或是联网工作副本，按当前状态另存。
+        let payload = match &self.revision_basis {
+            Some((_, original)) if self.data.matches_payload(original) => Arc::clone(original),
+            _ => Arc::new(self.payload()),
+        };
         self.staged_history.push(StagedHistoryBegin {
             title: title.into(),
             created_at_ms: now_ms(),
-            payload: self.payload(),
+            payload,
         });
+    }
+}
+
+impl VaultData {
+    // 原样交换业务数据，不像导入那样调整排序，以便失败时精确还原整个回滚副本。
+    fn replace_payload(&mut self, mut payload: SyncPayload) -> SyncPayload {
+        use std::mem::swap;
+        let SyncPayload {
+            accounts,
+            folders,
+            passkeys,
+            all_regular_account_ids,
+            all_regular_order_updated_at_ms,
+            all_regular_order_updated_device_name,
+            folder_order_ids,
+            folder_order_updated_at_ms,
+            folder_order_updated_device_name,
+        } = &mut payload;
+        swap(&mut self.accounts, accounts);
+        swap(&mut self.folders, folders);
+        swap(&mut self.passkeys, passkeys);
+        swap(&mut self.all_regular_account_ids, all_regular_account_ids);
+        swap(
+            &mut self.all_regular_order_updated_at_ms,
+            all_regular_order_updated_at_ms,
+        );
+        swap(
+            &mut self.all_regular_order_updated_device_name,
+            all_regular_order_updated_device_name,
+        );
+        swap(&mut self.folder_order_ids, folder_order_ids);
+        swap(
+            &mut self.folder_order_updated_at_ms,
+            folder_order_updated_at_ms,
+        );
+        swap(
+            &mut self.folder_order_updated_device_name,
+            folder_order_updated_device_name,
+        );
+        payload
+    }
+
+    fn matches_payload(&self, payload: &SyncPayload) -> bool {
+        self.accounts == payload.accounts
+            && self.folders == payload.folders
+            && self.passkeys == payload.passkeys
+            && self.all_regular_account_ids == payload.all_regular_account_ids
+            && self.all_regular_order_updated_at_ms == payload.all_regular_order_updated_at_ms
+            && self.all_regular_order_updated_device_name
+                == payload.all_regular_order_updated_device_name
+            && self.folder_order_ids == payload.folder_order_ids
+            && self.folder_order_updated_at_ms == payload.folder_order_updated_at_ms
+            && self.folder_order_updated_device_name == payload.folder_order_updated_device_name
     }
 }
 
@@ -1313,30 +1380,37 @@ fn run_local_command(v: &mut Vault, command: &str, args: Value) -> Result<Value,
         return do_command(v, command, args);
     }
     // 写命令只克隆当前活跃 VaultData（不含历史载荷），并在失败时完整回滚内存状态。
-    let prev_data = v.data.clone();
+    let mut profile = WriteProfile::start();
+    let mut prev_data = v.data.clone();
     let prev_history_index = v.history_index.clone();
     let prev_key = v.key.clone();
     let prev_wrapper = v.key_wrapper.clone();
     let prev_locked = v.locked;
     let prev_activity = v.last_activity_ms;
-    let prev_basis = v.revision_basis.clone();
+    let prev_basis = v.revision_basis.take();
     let prev_epoch = v.state_epoch;
     v.staged_history.clear();
-    v.revision_basis = Some((prev_data.business_revision, v.payload()));
-    match do_command(v, command, args) {
+    profile.mark("rollback_clone");
+    let original = Arc::new(prev_data.replace_payload(SyncPayload::default()));
+    v.revision_basis = Some((prev_data.business_revision, Arc::clone(&original)));
+    profile.mark("basis");
+    let result = do_command(v, command, args);
+    v.revision_basis = prev_basis;
+    match result {
         Ok(result) => {
-            v.revision_basis = prev_basis;
+            profile.mark("execute");
+            profile.log("command");
             Ok(result)
         }
         Err(error) => {
+            v.staged_history.clear();
+            prev_data.replace_payload(Arc::unwrap_or_clone(original));
             v.data = prev_data;
             v.history_index = prev_history_index;
             v.key = prev_key;
             v.key_wrapper = prev_wrapper;
             v.locked = prev_locked;
             v.last_activity_ms = prev_activity;
-            v.staged_history.clear();
-            v.revision_basis = prev_basis;
             v.state_epoch = prev_epoch;
             Err(error)
         }
@@ -1679,65 +1753,72 @@ fn do_command(v: &mut Vault, command: &str, args: Value) -> Result<Value, String
             created_at_ms: x.created_at_ms,
         }))
         .unwrap()),
-        "get_operation_history" => Ok(serde_json::to_value(
-            v.history_index
-                .undo
-                .iter()
-                .rev()
-                .map(|x| HistorySummary {
-                    id: x.id.clone(),
-                    title: x.title.clone(),
-                    created_at_ms: x.created_at_ms,
-                    stack: "undo".into(),
-                })
-                .chain(v.history_index.redo.iter().rev().map(|x| HistorySummary {
-                    id: x.id.clone(),
-                    title: x.title.clone(),
-                    created_at_ms: x.created_at_ms,
-                    stack: "redo".into(),
-                }))
-                .collect::<Vec<_>>(),
-        )
-        .unwrap()),
-        "list_local_snapshots" => Ok(serde_json::to_value(
-            v.history_index
+        "get_operation_history" => {
+            let index = &v.history_index;
+            let key = v.key.as_ref().ok_or("应用已锁定")?;
+            let issues = history_store::unavailable(&v.dir, key, index,
+                index.undo.iter().chain(&index.redo).map(HistoryEntryMeta::effective_payload_id));
+            let rows = [("undo", &index.undo), ("redo", &index.redo)].into_iter()
+                .flat_map(|(stack, entries)| entries.iter().rev().map(move |entry| (stack, entry)))
+                .map(|(stack, entry)| HistorySummary {
+                    id: entry.id.clone(),
+                    unavailable_reason: issues.get(entry.effective_payload_id()).cloned(),
+                    restore_available: !issues.contains_key(entry.effective_payload_id()),
+                    title: entry.title.clone(),
+                    created_at_ms: entry.created_at_ms,
+                    stack: stack.into(),
+                }).collect::<Vec<_>>();
+            Ok(json!(rows))
+        }
+        "list_local_snapshots" => {
+            let key = v.key.as_ref().ok_or("应用已锁定")?;
+            let issues = history_store::unavailable(&v.dir, key, &v.history_index,
+                v.history_index.snapshots.iter().map(SnapshotEntryMeta::effective_payload_id));
+            Ok(json!(v.history_index
                 .snapshots
                 .iter()
                 .map(|snapshot| LocalSnapshotSummary {
                     id: snapshot.id.clone(),
+                    unavailable_reason: issues.get(snapshot.effective_payload_id()).cloned(),
                     created_at_ms: snapshot.created_at_ms,
                     reason: snapshot.reason.clone(),
                     accounts: snapshot.accounts,
                     folders: snapshot.folders,
                     passkeys: snapshot.passkeys,
                 })
-                .collect::<Vec<_>>(),
-        )
-        .unwrap()),
+                .collect::<Vec<_>>()))
+        }
         "restore_local_snapshot" => {
-            let snapshot_id: String = arg(&args, "snapshotId")?;
-            let payload_id = v
-                .history_index
-                .snapshots
-                .iter()
-                .find(|snapshot| snapshot.id == snapshot_id)
-                .map(|snapshot| snapshot.effective_payload_id().to_string())
-                .ok_or("未找到本地安全快照")?;
+            // 整组快照都损坏时，可显式选择更早的历史。只接受当前索引中的记录标识。
+            let index = &v.history_index;
+            let (payload_id, restore_label, backup_title) = match (args.get("snapshotId"), args.get("historyId")) {
+                (Some(Value::String(id)), None) => (
+                    index.snapshots.iter()
+                        .find(|s| s.id == *id).map(SnapshotEntryMeta::effective_payload_id)
+                        .ok_or("未找到本地安全快照")?,
+                    "本地安全快照",
+                    "恢复本地安全快照前自动备份",
+                ),
+                (None, Some(Value::String(id))) => (
+                    index.undo.iter().chain(&index.redo)
+                        .find(|s| s.id == *id).map(HistoryEntryMeta::effective_payload_id)
+                        .ok_or("操作历史已变化，请重新打开列表")?,
+                    "操作历史记录",
+                    "恢复操作历史前自动备份",
+                ),
+                _ => return Err("请选择一条快照或操作历史".into()),
+            };
             let key = v
                 .key
                 .as_ref()
-                .ok_or_else(|| "应用已锁定，无法读取本地安全快照".to_string())?;
-            let payload = history_store::read_payload(&v.dir, key, &v.history_index, &payload_id)?;
-            v.begin("恢复本地安全快照前自动备份");
-            v.apply_payload(payload.clone());
+                .ok_or_else(|| format!("应用已锁定，无法读取{restore_label}"))?;
+            let payload = history_store::read_payload(&v.dir, key, index, payload_id)?;
+            let (accounts, folders, passkeys) = history_store::visible_counts(&payload);
+            v.begin(backup_title);
+            v.apply_payload(payload);
             v.save()?;
             Ok(json!({
-                "message": format!(
-                    "已恢复本地安全快照：账号 {}，文件夹 {}，通行密钥 {}",
-                    visible_accounts(&payload),
-                    visible_folders(&payload),
-                    visible_passkeys(&payload)
-                )
+                "message": format!("已恢复{restore_label}：账号 {accounts}，文件夹 {folders}，通行密钥 {passkeys}")
             }))
         }
         "undo_last_operation" => {

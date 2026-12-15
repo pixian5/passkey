@@ -448,11 +448,17 @@ pub(super) fn load_data(dir: &FsPath, key: &[u8; 32]) -> Result<VaultData, Strin
 }
 
 pub(super) fn save_data(dir: &FsPath, key: &[u8; 32], data: &VaultData) -> Result<(), String> {
+    let mut profile = WriteProfile::start();
     if dir.join(LOCK_TRANSACTION_FILE).exists() {
         return Err("存在尚未恢复的 Web 应用锁写入，拒绝覆盖保险库".into());
     }
     private_dir_result(dir)?;
     let raw = serde_json::to_vec(data).map_err(|e| format!("序列化 Web vault 失败：{e}"))?;
+    profile.mark("vault_serialize");
     let encrypted = encrypt(key, &raw)?;
-    write_private_atomic(dir, VAULT_FILE, &encrypted)
+    profile.mark("vault_encrypt");
+    write_private_atomic(dir, VAULT_FILE, &encrypted)?;
+    profile.mark("vault_replace");
+    profile.log("vault");
+    Ok(())
 }
