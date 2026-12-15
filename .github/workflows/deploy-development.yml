@@ -1,7 +1,16 @@
-name: Deploy Development Server
+name: Deploy Pass Web to Tencent Cloud
 
 on:
-  workflow_dispatch:
+  workflow_call:
+    secrets:
+      PASS_DEV_SERVER_HOST:
+        required: true
+      PASS_DEV_SERVER_USER:
+        required: true
+      PASS_DEV_SERVER_SSH_KEY:
+        required: true
+      PASS_DEV_SERVER_KNOWN_HOSTS:
+        required: true
 
 permissions:
   contents: read
@@ -11,26 +20,97 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    if: ${{ vars.PASS_DEV_DEPLOY_ENABLED == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
-      - name: 手动部署指定提交
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/codex-tauri/package-lock.json
+      - uses: dtolnay/rust-toolchain@1.86.0
+        with:
+          components: rustfmt
+      - name: 检查版本与准备网页文件
+        run: |
+          node scripts/version.mjs check
+          npm ci --prefix apps/codex-tauri
+          npm run prepare:dist --prefix apps/codex-tauri
+      - name: 检查并构建 Linux 服务
+        run: |
+          cargo fmt --manifest-path apps/pass-web/Cargo.toml --check
+          cargo test --manifest-path apps/pass-web/Cargo.toml --locked
+          cargo build --manifest-path apps/pass-web/Cargo.toml --release --locked
+      - id: meta
+        name: 读取发布版本
+        run: echo "version=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
+      - name: 打包网页服务与静态资源
+        run: |
+          set -euo pipefail
+          bundle_dir="$RUNNER_TEMP/pass-web-release"
+          install -d "$bundle_dir"
+          install -m 0755 apps/pass-web/target/release/pass-web "$bundle_dir/pass-web"
+          cp -a apps/codex-tauri/dist "$bundle_dir/dist"
+          cp VERSION "$bundle_dir/VERSION"
+          printf '%s\n' "$GITHUB_SHA" > "$bundle_dir/SOURCE_REVISION"
+          tar -C "$bundle_dir" -czf "$RUNNER_TEMP/pass-web-release.tar.gz" \
+            pass-web dist VERSION SOURCE_REVISION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pass-web-release-${{ github.sha }}
+          path: ${{ runner.temp }}/pass-web-release.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  deploy:
+    needs: package
+    if: ${{ vars.PASS_DEV_DEPLOY_ENABLED == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: pass-web-release-${{ github.sha }}
+          path: ${{ runner.temp }}/pass-web-release
+      - name: 准备 SSH 主机校验
         env:
-          DEPLOY_SHA: ${{ github.sha }}
-          DEPLOY_HOST: ${{ secrets.PASS_DEV_SERVER_HOST }}
-          DEPLOY_USER: ${{ secrets.PASS_DEV_SERVER_USER }}
           DEPLOY_KEY: ${{ secrets.PASS_DEV_SERVER_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.PASS_DEV_SERVER_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p "$RUNNER_TEMP/passkey-deploy-ssh"
-          printf '%s\n' "$DEPLOY_KEY" >"$RUNNER_TEMP/passkey-deploy-ssh/key"
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" >"$RUNNER_TEMP/passkey-deploy-ssh/known_hosts"
-          trap 'rm -rf "$RUNNER_TEMP/passkey-deploy-ssh"' EXIT
-          ssh -i "$RUNNER_TEMP/passkey-deploy-ssh/key" \
-            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$RUNNER_TEMP/passkey-deploy-ssh/known_hosts" \
-            "$DEPLOY_USER@$DEPLOY_HOST" "deploy $DEPLOY_SHA"
+          install -d "$RUNNER_TEMP/passkey-deploy-ssh"
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/passkey-deploy-ssh/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/passkey-deploy-ssh/known_hosts"
+          chmod 600 "$RUNNER_TEMP/passkey-deploy-ssh/key" "$RUNNER_TEMP/passkey-deploy-ssh/known_hosts"
+      - name: 上传并部署通过检查的版本
+        env:
+          DEPLOY_HOST: ${{ secrets.PASS_DEV_SERVER_HOST }}
+          DEPLOY_USER: ${{ secrets.PASS_DEV_SERVER_USER }}
+          RELEASE_VERSION: ${{ needs.package.outputs.version }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ssh_args=(
+            -i "$RUNNER_TEMP/passkey-deploy-ssh/key"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile="$RUNNER_TEMP/passkey-deploy-ssh/known_hosts"
+          )
+          archive_name="pass-web-${RELEASE_SHA}.tar.gz"
+          cat "$RUNNER_TEMP/pass-web-release/pass-web-release.tar.gz" | \
+            ssh -T "${ssh_args[@]}" "$DEPLOY_USER@$DEPLOY_HOST" \
+              "umask 077; install -d -m 0700 \"\$HOME/passkey-web/incoming\"; cat > \"\$HOME/passkey-web/incoming/$archive_name\""
+          ssh -T "${ssh_args[@]}" "$DEPLOY_USER@$DEPLOY_HOST" \
+            "bash -s -- '$RELEASE_VERSION' '$RELEASE_SHA' '$archive_name'" \
+            < scripts/deploy_pass_web_release.sh

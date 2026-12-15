@@ -1,6 +1,6 @@
 (() => {
   // extension_version.js
-  var PASS_EXTENSION_VERSION = "2.3.2";
+  var PASS_EXTENSION_VERSION = "2.3.6";
 
   // webauthn_client_data.js
   function normalizeHttpOrigin(value) {

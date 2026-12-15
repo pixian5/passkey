@@ -90,7 +90,7 @@ bash scripts/test_all.sh --docker
 
 当前事实和安全边界见 [`../../docs/current-app-extension-implementation-reference-zh.md`](../../docs/current-app-extension-implementation-reference-zh.md)。
 
-Ubuntu（发行版）可参考 `pass-web.service.example`，Caddy（反向代理）可参考 `Caddyfile.example`。按用户要求，部署工作流已停用且仅保留手动触发配置，提交后只运行检查，不自动更新服务器。本次腾讯云原生网页服务的目录、维护和后台验收见[安装记录](../../docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)。
+Ubuntu（发行版）可参考 `pass-web.service.example`，Caddy（反向代理）可参考 `Caddyfile.example`。腾讯云当前使用原生 systemd 服务；master 上 Pass Web 相关代码推送会先通过容器生命周期验收，再部署 Linux 二进制和网页文件。每次切换前备份 data/、users.json 与 web.env 并校验压缩包；健康检查失败时恢复旧版本和备份数据。Docker 镜像发布仍由独立手动工作流控制。本次自动化和数据保护细节见[部署记录](../../docs/20261215-0922-腾讯云代码自动部署与数据保全-GPT-6.md)，安装目录和维护命令见[安装记录](../../docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)。
 
 ## 后续阶段
 

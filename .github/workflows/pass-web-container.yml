@@ -5,6 +5,8 @@ on:
     branches: [master]
     paths:
       - .github/workflows/pass-web-container.yml
+      - .github/workflows/deploy-development.yml
+      - VERSION
       - apps/pass-web/**
       - apps/sync_server_ubuntu/**
       - apps/codex-tauri/**
@@ -16,6 +18,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/pass-web-container.yml
+      - .github/workflows/deploy-development.yml
+      - VERSION
       - apps/pass-web/**
       - apps/sync_server_ubuntu/**
       - apps/codex-tauri/**
@@ -63,3 +67,9 @@ jobs:
         run: |
           export PASS_WEB_BROWSER_MODULE="$RUNNER_TEMP/pass-web-browser/node_modules/playwright-core/index.mjs"
           bash scripts/test_pass_web_container_lifecycle.sh
+
+  deploy:
+    needs: lifecycle
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master' }}
+    uses: ./.github/workflows/deploy-development.yml
+    secrets: inherit

@@ -6,7 +6,7 @@
 
 ## 当前开发进度
 
-版本 `2.3.2`。Pass Web 超限同步载荷先本地预检，避免连接错误被错误排入自动重试；本轮网页 Rust 测试 46 项通过、2 项按设计忽略，Python 同步服务 `test_server.py` 44 项和真实进程交错回归通过。前端 344 项、桌面 65 项、Android（安卓）10 项及调试包构建通过。腾讯云仍运行手动安装的 2.3.1，自动部署保持关闭。[详细开发进度](docs/20261215-0410-当前开发进度-GPT-6.md)
+版本 `2.3.6`。Pass Web 的 Linux 发布备份与回滚脚本已在 Ubuntu 26.04 隔离目录通过模拟；仓库级 GitHub Actions（GitHub 自动化工作流）按用户要求暂停，自动部署变量仍为 false。本轮没有部署腾讯云，线上健康接口仍返回 2.3.1。只有用户明确恢复 Actions，才会重新启用自动流程。[隔离回滚测试记录](docs/20261215-1010-Linux部署脚本隔离回滚验证-GPT-6.md) · [当前开发进度](docs/20261215-1010-当前开发进度-GPT-6.md)
 
 此前 `2.2.4` 修复了跨平台构建与本地持久化。
 1. **管理页构建完整性**：`prepare:dist` 复制完整 `src`，修复遗漏 `app_version.js` 导致桌面/Web 页面无法启动；新增干净构建的 ESM 依赖图链接回归。
@@ -15,11 +15,11 @@
 
 此前里程碑回顾：**2.2.2 Web 表现层去重、删除影响计算与补偿队列调度解耦**（剥离 `dedup.js` 与 `sync_outbox_scheduler.js`，Node 单测 327 用例）；**2.1.1 Web 表现层实体排序与列表位移解耦**（扩充 `vault_filters.js`，Node 单测 254 用例）；**2.1.0 Web 表现层同步预览与差异裁决比对解耦**（剥离 `sync_preview.js`，Node 单测 249 用例）；**2.0.9 本地存储 Revision 乐观并发锁与三端 CAS 契约对齐**（Tauri SQLite、Pass Web 与扩展统一 `businessRevision` 递增与 `LOCAL_CHANGED` 守卫）；**2.0.8 Web 表现层模态弹窗与异步确认框解耦**（剥离 `dialog.js` 与 `ModalEscapeHandler`，Node 单测 240 用例）；**2.0.7 Web 表现层响应式 Store 与选择模型拆分**（剥离 `store.js` 与 `SelectionModel`，Node 单测 234 用例）；**2.0.6 Web 表现层工具集与过滤逻辑拆分**（剥离 `ui_utils.js` 与 `vault_filters.js`，Node 单测 228 用例）；**2.0.5 Web 表现层算法解耦**（剥离 `totp.js`，RFC 6238 与 Protobuf 单测闭环）；**2.0.4 Web 界面通信切面解耦与深色模式**（新建 `adapter.js` 抽象 PassClientAdapter，72 命令契约 100% 保持；引入深浅自适应变量）；**2.0.3 双端并发 CAS 混沌测试与 WebDAV ETag 防御**；**2.0.2 / 2.0.1 零警告与门禁加固**；**2.0.0 核心库 Clippy 零警告**。
 
-腾讯云网页端当前运行 2.3.1，使用 `pk.xbz.app` 经 Cloudflare Tunnel（Cloudflare 隧道）访问。管理员保险库确认为空，两个验收租户已清除并留有受限权限备份；历史过程见[2.2.8 安装记录](docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)，当前状态见[2.3.1 域名与服务器验收](docs/20261215-0316-腾讯云手动升级与域名验收-GPT-6.md)。
+腾讯云网页端目前运行 2.3.1，使用 `pk.xbz.app` 经 Cloudflare Tunnel（Cloudflare 隧道）访问。Actions 暂停期间不会因推送自动升级；管理员保险库确认为空，两个验收租户已清除并留有受限权限备份。历史过程见[2.2.8 安装记录](docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)和[2.3.1 域名与服务器验收](docs/20261215-0316-腾讯云手动升级与域名验收-GPT-6.md)。
 
 ## 下一步待实现
 
-下一步先核对 Android `clientDataHash` 协议契约，再轮换聊天中暴露的 Cloudflare API Token 并清理本机凭据副本；容量压力和扩展交错回归继续排期。服务器后续更新需要用户明确指令；macOS 与手机实体交互验收继续搁置，桌面 2 图形验收暂缓。[下一步计划](docs/20261215-0410-下一步待实现-GPT-6.md)
+下一步先撤销聊天中暴露的 GitHub Personal Access Token（个人访问令牌）和 Cloudflare 全局 API Token（应用程序接口令牌），再核对 Android `clientDataHash` 协议契约、开展容量压力和扩展交错回归。Actions 与自动部署恢复前，腾讯云保持 2.3.1；macOS 与手机实体交互验收继续搁置，桌面 2 图形验收暂缓。[下一步计划](docs/20261215-1010-下一步待实现-GPT-6.md)
 
 2.2.8 补齐 Chrome（浏览器）新版管理桥与后台统一锁，工作区及敏感设置使用后台主密码保护的数据密钥，迁移先保留加密恢复点并删除旧裸密钥；本地 340 项测试与真实浏览器复制存储后主密码解锁验收通过。[修复记录](docs/20261213-1100-Chrome统一锁与工作区密钥迁移-GPT-6.md)
 
