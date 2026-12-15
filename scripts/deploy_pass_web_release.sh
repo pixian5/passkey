@@ -37,10 +37,6 @@ service_stopped=0
 backup_verified=0
 deployment_verified=0
 
-if [[ -n "$previous_release" && -f "$previous_release/VERSION" ]]; then
-  previous_version="$(tr -d '[:space:]' < "$previous_release/VERSION")"
-fi
-
 wait_for_health() {
   local expected_version=$1
   local response
@@ -54,6 +50,24 @@ wait_for_health() {
     sleep 2
   done
   return 1
+}
+
+read_running_service_version() {
+  local response
+  response="$(curl --fail --silent --show-error --max-time 3 http://127.0.0.1:53335/healthz 2>/dev/null || true)"
+  [[ -n "$response" ]] || return 1
+  printf '%s' "$response" | python3 -c '
+import json, re, sys
+try:
+    body = json.load(sys.stdin)
+except (json.JSONDecodeError, UnicodeDecodeError):
+    sys.exit(1)
+version = body.get("version")
+if body.get("ok") is True and isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+    print(version)
+    sys.exit(0)
+sys.exit(1)
+'
 }
 
 finish() {
@@ -114,9 +128,18 @@ trap finish EXIT
   exit 1
 }
 systemctl --user is-active --quiet passkey-web.service || {
-  echo "Pass Web 服务未处于 active 状态，停止自动部署" >&2
+  echo "Pass Web 服务未处于 active 状态，拒绝发布" >&2
   exit 1
 }
+[[ -n "$previous_release" && -x "$previous_release/pass-web" ]] || {
+  echo "当前发布目录或旧版程序不可用，拒绝停止服务" >&2
+  exit 1
+}
+if ! previous_version="$(read_running_service_version)"; then
+  echo "无法从当前健康接口确认回滚版本，拒绝停止服务" >&2
+  exit 1
+fi
+echo "已确认当前运行版本 $previous_version，可用于故障回滚"
 
 if [[ "$(readlink -f "$root/current" 2>/dev/null || true)" == "$release_path" ]]; then
   if wait_for_health "$release_version"; then

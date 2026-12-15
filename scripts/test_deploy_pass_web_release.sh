@@ -17,7 +17,7 @@ printf 'active\n' > "$PASS_WEB_TEST_STATE"
 printf 'original encrypted vault bytes\n' > "$root/data/pass-web-vault-v1.enc"
 printf '{"users":["test-admin"]}\n' > "$root/users.json"
 printf 'PASS_WEB_REQUIRE_AUTH=1\n' > "$root/web.env"
-printf '2.3.5\n' > "$old_release/VERSION"
+# 模拟旧版目录缺少 VERSION：回滚版本必须从运行中的健康接口读取。
 printf 'fixture\n' > "$old_release/dist/index.html"
 printf '#!/bin/sh\nexit 0\n' > "$old_release/pass-web"
 chmod 0700 "$old_release/pass-web"
@@ -40,7 +40,11 @@ case "${1:-}" in
   start)
     printf 'active\n' > "$PASS_WEB_TEST_STATE"
     current_release="$(readlink -f "$HOME/passkey-web/current")"
-    current_version="$(cat "$current_release/VERSION")"
+    if [[ -f "$current_release/VERSION" ]]; then
+      current_version="$(cat "$current_release/VERSION")"
+    else
+      current_version="$(basename "$current_release" | cut -d- -f1)"
+    fi
     if [[ "${PASS_WEB_TEST_FAIL_VERSION:-}" == "$current_version" ]]; then
       printf 'mutated by failed release\n' > "$HOME/passkey-web/data/pass-web-vault-v1.enc"
     fi
@@ -55,7 +59,11 @@ cat > "$mock_bin/curl" <<'MOCK_CURL'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 current_release="$(readlink -f "$HOME/passkey-web/current")"
-current_version="$(cat "$current_release/VERSION")"
+if [[ -f "$current_release/VERSION" ]]; then
+  current_version="$(cat "$current_release/VERSION")"
+else
+  current_version="$(basename "$current_release" | cut -d- -f1)"
+fi
 if [[ "${PASS_WEB_TEST_FAIL_VERSION:-}" == "$current_version" ]]; then
   printf '{"ok":false,"service":"pass-web","version":"%s"}\n' "$current_version"
 else
@@ -85,7 +93,25 @@ make_release() {
 sha_one="1111111111111111111111111111111111111111"
 make_release 2.3.6 "$sha_one"
 # 显式用 Bash 执行，避免 Windows 工作区上传后丢失可执行权限位。
-bash "$repo_root/scripts/deploy_pass_web_release.sh" 2.3.6 "$sha_one" "pass-web-$sha_one.tar.gz" \
+export PASS_WEB_TEST_FAIL_VERSION=2.3.6
+if bash "$repo_root/scripts/deploy_pass_web_release.sh" 2.3.6 "$sha_one" "pass-web-$sha_one.tar.gz" \
+  > "$test_root/legacy-rollback.log" 2>&1; then
+  echo "缺少 VERSION 的旧版回滚故障注入意外成功" >&2
+  exit 1
+fi
+unset PASS_WEB_TEST_FAIL_VERSION
+[[ "$(readlink -f "$root/current")" == "$old_release" ]]
+[[ ! -e "$old_release/VERSION" ]]
+[[ "$(cat "$PASS_WEB_TEST_STATE")" == active ]]
+grep -q '已恢复版本 2.3.5' "$test_root/legacy-rollback.log"
+grep -q 'original encrypted vault bytes' "$root/data/pass-web-vault-v1.enc"
+legacy_failed_data="$(find "$root/backups" -mindepth 3 -maxdepth 3 -type f -path '*/failed-data/pass-web-vault-v1.enc' -print -quit)"
+[[ -n "$legacy_failed_data" ]]
+grep -q 'mutated by failed release' "$legacy_failed_data"
+
+sha_two="2222222222222222222222222222222222222222"
+make_release 2.3.6 "$sha_two"
+bash "$repo_root/scripts/deploy_pass_web_release.sh" 2.3.6 "$sha_two" "pass-web-$sha_two.tar.gz" \
   > "$test_root/success.log" 2>&1
 
 [[ "$(cat "$(readlink -f "$root/current")/VERSION")" == 2.3.6 ]]
@@ -106,10 +132,10 @@ cmp "$root/data/pass-web-vault-v1.enc" "$test_root/backup-vault.enc"
 cmp "$root/users.json" <(tar -xOzf "$first_backup/data-config.tar.gz" users.json)
 cmp "$root/web.env" <(tar -xOzf "$first_backup/data-config.tar.gz" web.env)
 
-sha_two="2222222222222222222222222222222222222222"
-make_release 2.3.7 "$sha_two"
+sha_three="3333333333333333333333333333333333333333"
+make_release 2.3.7 "$sha_three"
 export PASS_WEB_TEST_FAIL_VERSION=2.3.7
-if bash "$repo_root/scripts/deploy_pass_web_release.sh" 2.3.7 "$sha_two" "pass-web-$sha_two.tar.gz" \
+if bash "$repo_root/scripts/deploy_pass_web_release.sh" 2.3.7 "$sha_three" "pass-web-$sha_three.tar.gz" \
   > "$test_root/failure.log" 2>&1; then
   echo "故障注入的版本意外部署成功" >&2
   exit 1
