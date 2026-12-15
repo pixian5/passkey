@@ -10,6 +10,12 @@
 
 Pass Web 支持两种模式：未配置 `PASS_WEB_USERS_FILE` 时为单保险库；配置用户文件并设 `PASS_WEB_REQUIRE_AUTH=1` 后启用网页登录、安全 Cookie 和按用户 UUID 隔离的独立保险库。账户通过 `pass-web --add-user <用户文件> <用户名>` 创建，密码从标准输入读取，最多 256 个账户。公网模式应启用 Secure Cookie 并通过 HTTPS 反向代理；`PASS_WEB_AUTH_TOKEN` 是旧式网页访问令牌，不等同于同步 Bearer Token。Docker 默认只发布宿主机回环端口，并用 `PASS_WEB_TRUSTED_LOOPBACK_PROXY=1` 支持本机开发；对外服务应关闭该开关并配置网页登录。启动时通过内核文件锁拒绝同一数据目录的第二个写实例，目前没有跨进程 revision/CAS。进程退出或崩溃时内核自动释放锁，遗留普通文件不需要人工删除。
 
+## 查询程序版本
+
+从 2.3.8 起，运行 `pass-web --version` 或 `pass-web -V` 只打印程序名和编译版本后退出。查询不加载服务配置、不创建数据目录、不监听端口。无参数时才启动网页服务。未知参数或参数数量不正确会显示用法并以非零状态退出。
+
+旧程序可能忽略版本参数并启动服务。无法确认程序版本时，请先查看发布目录的 `VERSION` 文件或运行中服务的 `/healthz` 接口。
+
 ## 本机运行
 
 ```bash

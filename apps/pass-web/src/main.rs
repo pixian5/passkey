@@ -5691,24 +5691,39 @@ async fn static_file(State(state): State<AppState>, uri: Uri) -> Response {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if env::args().nth(1).as_deref() == Some("--add-user") {
-        use std::io::Read;
-        let args: Vec<_> = env::args().collect();
-        if args.len() != 4 {
-            return Err("用法：pass-web --add-user 用户配置文件 用户名，密码从标准输入读取".into());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 只有无参数启动才初始化异步运行时、加载配置、打开保险库和监听端口。
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => run_server(),
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            Ok(())
         }
-        let mut password = Zeroizing::new(String::new());
-        std::io::stdin().take(4097).read_to_string(&mut password)?;
-        let password = password
-            .strip_suffix("\r\n")
-            .or_else(|| password.strip_suffix('\n'))
-            .unwrap_or(&password);
-        let id = web_auth::create_user(FsPath::new(&args[2]), &args[3], password)?;
-        println!("WEB_USER_CREATED {id}");
-        return Ok(());
+        [flag, path, name] if flag == "--add-user" => {
+            let username = name.to_str().ok_or("用户名必须是有效的 UTF-8 文本")?;
+            add_user(FsPath::new(path), username)
+        }
+        // 不回显传入的参数，避免误输入的敏感内容进入日志。
+        _ => Err("用法：pass-web [--version | -V | --add-user 用户配置文件 用户名]，新增用户时密码从标准输入读取".into()),
     }
+}
+
+fn add_user(path: &FsPath, username: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+    let mut password = Zeroizing::new(String::new());
+    std::io::stdin().take(4097).read_to_string(&mut password)?;
+    let password = password
+        .strip_suffix("\r\n")
+        .or_else(|| password.strip_suffix('\n'))
+        .unwrap_or(&password);
+    let id = web_auth::create_user(path, username, password)?;
+    println!("WEB_USER_CREATED {id}");
+    Ok(())
+}
+
+#[tokio::main]
+async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = PathBuf::from(env::var("PASS_WEB_DATA_DIR").unwrap_or_else(|_| "./data".into()));
     let static_dir = PathBuf::from(
         env::var("PASS_WEB_STATIC_DIR").unwrap_or_else(|_| "../codex-tauri/dist".into()),
