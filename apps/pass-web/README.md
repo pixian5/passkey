@@ -102,7 +102,7 @@ bash scripts/test_all.sh --docker
 
 当前事实和安全边界见 [`../../docs/current-app-extension-implementation-reference-zh.md`](../../docs/current-app-extension-implementation-reference-zh.md)。
 
-Ubuntu（发行版）可参考 pass-web.service.example，Caddy（反向代理）可参考 Caddyfile.example。截至 2026 年 12 月 17 日，腾讯云运行原生 systemd 服务：主分支推送先由 pass-web-container.yml 执行隔离容器生命周期回归，再调用 deploy-development.yml 构建并部署到 $HOME/passkey-web；部署由 PASS_DEV_DEPLOY_ENABLED 控制，使用停服备份、健康检查和失败回滚。deploy-pass-web.yml 是目标为 /opt/pass 的旧 Docker 手动发布流程，不是当前生产发布入口。 本轮 2.4.8 推送及线上健康版本仍待验收，详见[本轮实施记录](../../docs/20261217-2159-部署历史恢复与性能验收-GPT-6.md)；上次自动部署配置见[部署记录](../../docs/20261216-0010-恢复原生服务自动部署-GPT-6.md)，安装目录和维护命令见[安装记录](../../docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)。
+Ubuntu（发行版）可参考 pass-web.service.example，Caddy（反向代理）可参考 Caddyfile.example。截至 2026 年 12 月 17 日，腾讯云运行原生 systemd 服务：主分支推送先由 pass-web-container.yml 执行隔离容器生命周期回归，再调用 deploy-development.yml 构建并部署到 $HOME/passkey-web；部署由 PASS_DEV_DEPLOY_ENABLED 控制，使用停服备份、健康检查和失败回滚。deploy-pass-web.yml 是目标为 /opt/pass 的旧 Docker 手动发布流程，不是当前生产发布入口。 本轮 2.4.8 已通过 Pass Web Container 工作流并由自动部署发布，公网 /healthz 已返回 2.4.8；实施细节见[本轮实施记录](../../docs/20261217-2159-部署历史恢复与性能验收-GPT-6.md)；上次自动部署配置见[部署记录](../../docs/20261216-0010-恢复原生服务自动部署-GPT-6.md)，安装目录和维护命令见[安装记录](../../docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)。
 
 ## 后续阶段
 
