@@ -1,20 +1,20 @@
 {
   "name": "codex-tauri",
   "private": true,
-  "version": "2.5.4",
+  "version": "2.5.5",
   "type": "module",
   "scripts": {
     "prepare:dist": "node scripts/prepare-dist.mjs",
     "sync:web-ui": "node scripts/sync-web-ui.mjs",
     "dev": "npm run prepare:dist && tauri dev",
-    "build": "npm run prepare:dist && tauri build",
+    "build": "npm run prepare:dist && node scripts/tauri-build.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.1.0",
+    "@tauri-apps/api": "^2.13.0",
     "jsqr": "^1.4.0"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.1.0"
+    "@tauri-apps/cli": "^2.13.1"
   }
 }

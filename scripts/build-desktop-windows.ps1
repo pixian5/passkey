@@ -12,6 +12,20 @@ $manifest = Join-Path $repoRoot 'apps/codex-tauri/src-tauri/Cargo.toml'
 $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'apps/codex-tauri/src-tauri/target' }
 $arguments = @('build', '--manifest-path', $manifest, '--locked')
 if ($Profile -eq 'release') { $arguments += '--release' }
+
+# GNU windres（Windows 资源编译器）和 gcc/cc1 必须来自同一套 MinGW。
+# 某些开发环境会把其他 DLL 目录放在 PATH 前面，导致资源预处理失败。
+$pathEntries = @($env:PATH -split [IO.Path]::PathSeparator | Where-Object { $_ })
+$toolchainBin = $pathEntries | Where-Object {
+    (Test-Path -LiteralPath (Join-Path $_ 'windres.exe')) -and
+    (Test-Path -LiteralPath (Join-Path $_ 'gcc.exe')) -and
+    (Test-Path -LiteralPath (Join-Path $_ '..\lib\gcc'))
+} | Select-Object -First 1
+if ($toolchainBin) {
+    $env:PATH = @($toolchainBin) + @($pathEntries | Where-Object { $_ -ne $toolchainBin }) -join [IO.Path]::PathSeparator
+    Write-Output "已将 MinGW 工具链置于 PATH 首位：$toolchainBin"
+}
+
 # 编译和资源准备在后台命令执行，脚本不启动窗口或替换正在运行的用户程序。
 & npm --prefix (Join-Path $repoRoot 'apps/codex-tauri') run prepare:dist
 if ($LASTEXITCODE -ne 0) { throw '前端资源构建失败' }

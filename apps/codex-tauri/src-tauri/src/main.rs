@@ -4062,6 +4062,7 @@ fn create_folder(
         deleted_device_name: String::new(),
         created_at_ms: now,
         updated_at_ms: now,
+        field_clocks: Default::default(),
     };
     let pre_payload = snapshot_current_vault(&conn, &dir, "新建文件夹前自动备份")?;
     folders.push(folder.clone());
