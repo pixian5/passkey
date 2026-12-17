@@ -673,8 +673,10 @@ mod performance_tests {
         }
         fs::create_dir_all(&history_dir).unwrap();
 
-        let mut index = HistoryIndex::default();
-        index.version = 2;
+        let mut index = HistoryIndex {
+            version: 2,
+            ..HistoryIndex::default()
+        };
         let mut payload_ids = Vec::with_capacity(100);
         let mut bases = BTreeSet::new();
         for group in 0..5 {
@@ -710,7 +712,7 @@ mod performance_tests {
             }
         }
 
-        for sequence in 80..100 {
+        for (sequence, payload_id) in payload_ids.iter().enumerate().skip(80).take(20) {
             index.snapshots.push(SnapshotEntryMeta {
                 id: Uuid::new_v4().to_string(),
                 created_at_ms: sequence as i64,
@@ -718,7 +720,7 @@ mod performance_tests {
                 accounts: vault.data.accounts.len(),
                 folders: 0,
                 passkeys: 0,
-                payload_id: payload_ids[sequence].clone(),
+                payload_id: payload_id.clone(),
             });
         }
         let history_checkpoint_count = bases.len();

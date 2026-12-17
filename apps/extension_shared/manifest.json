@@ -5,7 +5,7 @@
   },
   "name": "Pass",
   "description": "Password manager extension with device name, domain alias groups, autofill, and encrypted local vault.",
-  "version": "2.4.7",
+  "version": "2.4.8",
   "permissions": [
     "storage",
     "unlimitedStorage",

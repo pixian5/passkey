@@ -188,8 +188,9 @@ cmp "$root/web.env" <(printf 'PASS_WEB_REQUIRE_AUTH=1\n')
 failed_data="$(find "$root/backups" -mindepth 3 -maxdepth 3 -type f -path '*/failed-data/pass-web-vault-v1.enc' -print -quit)"
 [[ -n "$failed_data" ]]
 grep -q 'mutated by failed release' "$failed_data"
-grep -q 'mutated history by failed release' "$failed_data/tenants/test-tenant-a/history/tenant-a-entry.enc"
-grep -q 'new history written by failed release' "$failed_data/tenants/test-tenant-a/history/failed-release-entry.enc"
+failed_data_root="$(dirname "$failed_data")"
+grep -q 'mutated history by failed release' "$failed_data_root/tenants/test-tenant-a/history/tenant-a-entry.enc"
+grep -q 'new history written by failed release' "$failed_data_root/tenants/test-tenant-a/history/failed-release-entry.enc"
 cmp "$root/data/tenants/test-tenant-a/history/tenant-a-entry.enc" <(printf 'synthetic encrypted tenant A history entry\n')
 grep -q '已恢复版本 2.3.6' "$test_root/failure.log"
 
