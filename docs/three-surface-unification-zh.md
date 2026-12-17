@@ -242,7 +242,7 @@ cd apps/pass-web && cargo test && cargo build --release
 
 旧 Chrome 壳和专用构建入口已移除；Chrome 只加载 `apps/extension_chrome_web`。
 
-## 8. 当前对齐结论（版本 2.4.8）
+## 8. 当前对齐结论（版本 2.4.9）
 
 三个管理面共用[同步管理中心](../apps/codex-tauri/src/sync_center.js)和每页 100 条的账号视图。同步管理中心保存会话内最近 30 条记录，扩展多目标报告采用主源容量。自建服务的容量预检失败或收到 413 时首次即暂停，常规退避只用于可重试故障。[测试记录](20261215-1505-四端同步容量与综合验收-GPT-6.md)
 

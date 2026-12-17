@@ -5,8 +5,8 @@
 //! 增量只依赖一个完整恢复点。依赖关系保存在加密主库中，文件名不暴露记录之间的关系。
 
 use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
-    Aes256Gcm, Nonce,
+    aead::{Aead, AeadInPlace, KeyInit, Payload},
+    Aes256Gcm, Nonce, Tag,
 };
 use pass_merge::v2::SyncPayload;
 use rand::RngCore;
@@ -251,6 +251,41 @@ fn read_bytes(
     decrypt_with_aad(key, aad, &raw)
 }
 
+/// 仅认证完整恢复点并返回明文长度，避免为列表可用性检查额外分配一份完整明文。
+/// 每次调用仍会从磁盘读取并完整执行 AES-GCM（高级加密标准-Galois/计数器模式）认证。
+fn verify_len_with_aad(
+    data_dir: &Path,
+    key: &[u8; 32],
+    payload_id: &str,
+    aad: &[u8],
+) -> Result<usize, String> {
+    let file_name = entry_file_name(payload_id)?;
+    let path = entry_dir(data_dir).join(file_name);
+    let mut raw = fs::read(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "文件缺失",
+        std::io::ErrorKind::PermissionDenied => "没有文件读取权限",
+        _ => "文件读取失败",
+    })?;
+    if raw.len() < 28 {
+        return Err("密文被截断".into());
+    }
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&raw[..12]);
+    let tag_offset = raw.len() - 16;
+    let mut tag_bytes = [0u8; 16];
+    tag_bytes.copy_from_slice(&raw[tag_offset..]);
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
+    cipher
+        .decrypt_in_place_detached(
+            Nonce::from_slice(&nonce_bytes),
+            aad,
+            &mut raw[12..tag_offset],
+            Tag::from_slice(&tag_bytes),
+        )
+        .map_err(|_| "密文认证失败".to_string())?;
+    Ok(tag_offset - 12)
+}
+
 fn delta_aad(id: &str, base: &str) -> Vec<u8> {
     format!("pass.web.history-delta.v1:{id}:{base}").into_bytes()
 }
@@ -266,11 +301,48 @@ pub fn unavailable<'a>(
     let mut checkpoints = BTreeMap::new();
     let mut failures = BTreeMap::new();
     let ids = ids.collect::<BTreeSet<_>>();
+    let base_ids = ids
+        .iter()
+        .map(|id| index.bases.get(*id).map_or(*id, String::as_str))
+        .collect::<BTreeSet<_>>();
+    let base_vec = base_ids.iter().copied().collect::<Vec<_>>();
+    let worker_count = std::thread::available_parallelism()
+        .map(|count| count.get().min(4).min(base_vec.len()))
+        .unwrap_or(1);
+    if worker_count <= 1 {
+        for &base in &base_vec {
+            checkpoints.insert(
+                base,
+                verify_len_with_aad(data_dir, key, base, &entry_aad(base)),
+            );
+        }
+    } else {
+        let chunk_size = base_vec.len().div_ceil(worker_count);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in base_vec.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|&base| {
+                            (
+                                base,
+                                verify_len_with_aad(data_dir, key, base, &entry_aad(base)),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            for handle in handles {
+                for (base, result) in handle.join().expect("历史恢复点校验线程异常") {
+                    checkpoints.insert(base, result);
+                }
+            }
+        });
+    }
     for &id in &ids {
         let base = index.bases.get(id).map_or(id, String::as_str);
-        let checked = checkpoints.entry(base).or_insert_with(|| {
-            read_bytes(data_dir, key, base, &entry_aad(base)).map(|bytes| bytes.len())
-        });
+        let checked = checkpoints.get(base).expect("历史恢复点校验结果缺失");
         let reason = match checked {
             Err(error) => Some(format!("完整恢复点{error}")),
             Ok(_) if id == base => None,

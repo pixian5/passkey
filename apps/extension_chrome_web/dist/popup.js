@@ -879,7 +879,7 @@
   }
 
   // apps/extension_shared/extension_version.js
-  var PASS_EXTENSION_VERSION = "2.4.8";
+  var PASS_EXTENSION_VERSION = "2.4.9";
 
   // apps/extension_shared/popup.js
   var STORAGE_KEY_DEVICE_NAME = "pass.deviceName";

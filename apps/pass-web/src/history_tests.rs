@@ -116,6 +116,51 @@ fn budget_keeps_indirect_base_and_collects_last_reference() {
 }
 
 #[test]
+fn availability_verifies_aead_and_reports_damaged_base_and_delta() {
+    let dir = directory();
+    let key = [29; 32];
+    let mut index = HistoryIndex::default();
+    let payload = fixture();
+    let base = history_store::write_history(&dir, &key, &mut index, &payload).unwrap();
+    index.undo.push(HistoryEntryMeta {
+        id: "full".into(),
+        title: "完整点".into(),
+        created_at_ms: 1,
+        payload_id: base.clone(),
+    });
+    let delta = history_store::write_history(&dir, &key, &mut index, &payload).unwrap();
+    index.undo.push(HistoryEntryMeta {
+        id: "delta".into(),
+        title: "增量点".into(),
+        created_at_ms: 2,
+        payload_id: delta.clone(),
+    });
+    index.bases.insert(delta.clone(), base.clone());
+
+    let ids = [base.as_str(), delta.as_str()];
+    assert!(history_store::unavailable(&dir, &key, &index, ids.into_iter()).is_empty());
+
+    let base_path = dir.join("history").join(format!("{base}.enc"));
+    let mut raw = fs::read(&base_path).unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    fs::write(&base_path, raw).unwrap();
+    let issues = history_store::unavailable(&dir, &key, &index, ids.into_iter());
+    assert_eq!(issues.len(), 2);
+    assert!(issues[base.as_str()].contains("完整恢复点密文认证失败"));
+    assert!(issues[delta.as_str()].contains("完整恢复点密文认证失败"));
+
+    // 恢复基准后单独损坏增量密文，确保增量也在每次扫描时通过认证。
+    history_store::write_payload(&dir, &key, &base, &fixture()).unwrap();
+    let delta_path = dir.join("history").join(format!("{delta}.enc"));
+    let mut raw = fs::read(&delta_path).unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    fs::write(&delta_path, raw).unwrap();
+    let issues = history_store::unavailable(&dir, &key, &index, ids.into_iter());
+    assert_eq!(issues.len(), 1);
+    assert!(issues[delta.as_str()].contains("增量密文认证失败"));
+}
+
+#[test]
 fn bad_dependencies_do_not_commit_or_poison_the_next_checkpoint() {
     let dir = directory();
     let mut v = Vault::open(dir.clone()).unwrap();
