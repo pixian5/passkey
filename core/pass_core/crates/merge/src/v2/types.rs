@@ -5,6 +5,16 @@ use serde_json::Value;
 
 use super::policy::DEFAULT_DEVICE_NAME;
 
+/// 字段级最后写入时钟。旧数据没有该字段时由归一化逻辑从实体时间补齐。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldClock {
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub device_name: String,
+}
+
 /// Accept `null` or missing as `T::default()` (Swift optional bools often encode null).
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -110,6 +120,9 @@ pub struct PasswordAccount {
     pub last_operated_device_name: String,
     #[serde(default)]
     pub created_device_name: String,
+    /// 账号中其余可变属性的字段级时钟。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_clocks: BTreeMap<String, FieldClock>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -143,6 +156,9 @@ pub struct Folder {
     pub created_at_ms: i64,
     #[serde(default)]
     pub updated_at_ms: i64,
+    /// 文件夹属性的字段级时钟。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_clocks: BTreeMap<String, FieldClock>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -190,6 +206,9 @@ pub struct Passkey {
     pub deleted_at_ms: Option<i64>,
     #[serde(default)]
     pub deleted_device_name: String,
+    /// 通行密钥各可变属性的字段级时钟。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_clocks: BTreeMap<String, FieldClock>,
 }
 
 fn default_alg() -> i64 {

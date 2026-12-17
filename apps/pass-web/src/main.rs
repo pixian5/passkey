@@ -44,8 +44,8 @@ use pass_merge::v2::{
     evaluate_sync_safety, mark_folder_membership, normalize_all_regular_order,
     normalize_folder_regular_order, normalize_folder_regular_orders, permanently_delete_account,
     permanently_delete_folder, restore_account_fields, set_account_pinned, soft_delete_account,
-    sync_alias_groups, Folder, Passkey, PasswordAccount, SyncOperationReport, SyncPayload,
-    SyncSafetyStatus,
+    stamp_changed_field_clocks, sync_alias_groups, Folder, Passkey, PasswordAccount,
+    SyncOperationReport, SyncPayload, SyncSafetyStatus,
 };
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
@@ -627,6 +627,22 @@ impl Vault {
             }
         }
         let mut profile = WriteProfile::start();
+        // 本地写入前比较修改前快照，只为实际变化的附加字段写入字段时钟。
+        // 同步合并结果若已经携带另一台设备的时钟，则保留来源时钟。
+        if let Some(before) = self
+            .staged_history
+            .first()
+            .map(|item| item.payload.as_ref())
+            .or_else(|| {
+                self.revision_basis
+                    .as_ref()
+                    .map(|(_, payload)| payload.as_ref())
+            })
+        {
+            let mut after = self.payload();
+            stamp_changed_field_clocks(before, &mut after, now_ms(), &self.data.device_name);
+            self.data.replace_payload(after);
+        }
         let next_revision = match &self.revision_basis {
             Some((revision, payload)) => revision + i64::from(!self.data.matches_payload(payload)),
             None => self.data.business_revision + 1,

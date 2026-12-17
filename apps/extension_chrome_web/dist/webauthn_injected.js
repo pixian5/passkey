@@ -1,6 +1,6 @@
 (() => {
   // apps/extension_shared/extension_version.js
-  var PASS_EXTENSION_VERSION = "2.5.0";
+  var PASS_EXTENSION_VERSION = "2.5.4";
 
   // apps/extension_shared/webauthn_client_data.js
   function normalizeHttpOrigin(value) {

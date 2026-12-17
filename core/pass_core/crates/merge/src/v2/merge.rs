@@ -12,13 +12,459 @@ use super::normalize::{
 use super::policy::{
     DEFAULT_DEVICE_NAME, FIXED_NEW_ACCOUNT_FOLDER_ID, FIXED_NEW_ACCOUNT_FOLDER_NAME,
 };
-use super::types::{AccountFolderMembershipState, Folder, Passkey, PasswordAccount, SyncPayload};
+use super::types::{
+    AccountFolderMembershipState, FieldClock, Folder, Passkey, PasswordAccount, SyncPayload,
+};
 
 #[derive(Debug, Clone)]
 struct FieldWinner {
     value: String,
     updated_at_ms: i64,
     device_name: String,
+}
+
+fn fallback_field_clock(updated_at_ms: i64, device_name: &str) -> FieldClock {
+    FieldClock {
+        updated_at_ms,
+        device_name: if device_name.trim().is_empty() {
+            DEFAULT_DEVICE_NAME.to_string()
+        } else {
+            device_name.to_string()
+        },
+    }
+}
+
+fn field_clock(
+    clocks: &BTreeMap<String, FieldClock>,
+    field: &str,
+    updated_at_ms: i64,
+    device_name: &str,
+) -> FieldClock {
+    clocks
+        .get(field)
+        .filter(|clock| clock.updated_at_ms > 0 || !clock.device_name.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| fallback_field_clock(updated_at_ms, device_name))
+}
+
+fn scoped_field_clock(
+    clocks: &BTreeMap<String, FieldClock>,
+    field: &str,
+    parent_at: i64,
+    device_name: &str,
+) -> FieldClock {
+    field_clock(clocks, field, parent_at, device_name)
+}
+
+fn empty_json_value(value: &Value) -> bool {
+    value.is_null()
+        || value.as_str().is_some_and(|text| text.is_empty())
+        || value.as_array().is_some_and(Vec::is_empty)
+        || value.as_object().is_some_and(Map::is_empty)
+}
+
+fn stable_json_value(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys = map.keys().collect::<Vec<_>>();
+            keys.sort();
+            let mut output = String::from("{");
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                output.push_str(&serde_json::to_string(key).unwrap_or_default());
+                output.push(':');
+                output.push_str(&stable_json_value(&map[*key]));
+            }
+            output.push('}');
+            output
+        }
+        Value::Array(values) => {
+            let mut output = String::from("[");
+            for (index, item) in values.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                output.push_str(&stable_json_value(item));
+            }
+            output.push(']');
+            output
+        }
+        _ => serde_json::to_string(value).unwrap_or_default(),
+    }
+}
+
+fn choose_clocked_json(
+    left: Value,
+    left_clock: FieldClock,
+    left_parent_at: i64,
+    right: Value,
+    right_clock: FieldClock,
+    right_parent_at: i64,
+) -> (Value, FieldClock) {
+    if left_clock.updated_at_ms > right_clock.updated_at_ms {
+        return (left, left_clock);
+    }
+    if right_clock.updated_at_ms > left_clock.updated_at_ms {
+        return (right, right_clock);
+    }
+    if stable_json_value(&left) == stable_json_value(&right) {
+        return if stable_tie_value(&left_clock.device_name)
+            >= stable_tie_value(&right_clock.device_name)
+        {
+            (left, left_clock)
+        } else {
+            (right, right_clock)
+        };
+    }
+    if empty_json_value(&left) && !empty_json_value(&right) {
+        return (right, right_clock);
+    }
+    if empty_json_value(&right) && !empty_json_value(&left) {
+        return (left, left_clock);
+    }
+    if left_parent_at > right_parent_at {
+        return (left, left_clock);
+    }
+    if right_parent_at > left_parent_at {
+        return (right, right_clock);
+    }
+    let left_device = stable_tie_value(&left_clock.device_name);
+    let right_device = stable_tie_value(&right_clock.device_name);
+    if left_device != right_device {
+        return if left_device > right_device {
+            (left, left_clock)
+        } else {
+            (right, right_clock)
+        };
+    }
+    let left_key = stable_json_value(&left);
+    let right_key = stable_json_value(&right);
+    if left_key >= right_key {
+        (left, left_clock)
+    } else {
+        (right, right_clock)
+    }
+}
+
+fn merge_clocked_json_fields(
+    result: &mut Value,
+    left: &Value,
+    right: &Value,
+    left_clocks: &BTreeMap<String, FieldClock>,
+    right_clocks: &BTreeMap<String, FieldClock>,
+    left_parent_at: i64,
+    left_device: &str,
+    right_parent_at: i64,
+    right_device: &str,
+    fields: &[&str],
+) {
+    let Some(result_map) = result.as_object_mut() else {
+        return;
+    };
+    let left_map = left.as_object();
+    let right_map = right.as_object();
+    // 先保留双方未知字段的时钟。这样未来新增字段经过旧版本合并时，
+    // 不会因为当前版本只认识部分字段而丢失其时间信息。
+    let mut clocks = BTreeMap::new();
+    let mut clock_names = BTreeMap::new();
+    for name in left_clocks.keys().chain(right_clocks.keys()) {
+        clock_names.insert(name.clone(), ());
+    }
+    for name in clock_names.keys() {
+        if fields.iter().any(|field| *field == name) {
+            continue;
+        }
+        let winner = match (left_clocks.get(name), right_clocks.get(name)) {
+            (Some(left_clock), None) => left_clock.clone(),
+            (None, Some(right_clock)) => right_clock.clone(),
+            _ => {
+                let left_clock = field_clock(left_clocks, name, left_parent_at, left_device);
+                let right_clock = field_clock(right_clocks, name, right_parent_at, right_device);
+                if left_clock.updated_at_ms > right_clock.updated_at_ms
+                    || (left_clock.updated_at_ms == right_clock.updated_at_ms
+                        && stable_tie_value(&left_clock.device_name)
+                            >= stable_tie_value(&right_clock.device_name))
+                {
+                    left_clock
+                } else {
+                    right_clock
+                }
+            }
+        };
+        clocks.insert(name.clone(), winner);
+    }
+    for field in fields {
+        if *field == "pinnedViews" {
+            let left_views = left_map
+                .and_then(|map| map.get(*field))
+                .and_then(Value::as_object);
+            let right_views = right_map
+                .and_then(|map| map.get(*field))
+                .and_then(Value::as_object);
+            if left_views.is_some() || right_views.is_some() {
+                let mut scopes = BTreeMap::new();
+                for scope in left_views.into_iter().flat_map(|map| map.keys()) {
+                    scopes.insert(scope.clone(), ());
+                }
+                for scope in right_views.into_iter().flat_map(|map| map.keys()) {
+                    scopes.insert(scope.clone(), ());
+                }
+                let mut merged_views = Map::new();
+                for scope in scopes.keys() {
+                    let left_present = left_views.is_some_and(|map| map.contains_key(scope));
+                    let right_present = right_views.is_some_and(|map| map.contains_key(scope));
+                    let left_value = left_views
+                        .and_then(|map| map.get(scope))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let right_value = right_views
+                        .and_then(|map| map.get(scope))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let clock_name = format!("pinnedViews.{}", scope);
+                    let left_clock = if left_clocks.contains_key(&clock_name) {
+                        scoped_field_clock(left_clocks, &clock_name, left_parent_at, left_device)
+                    } else {
+                        field_clock(left_clocks, "pinnedViews", left_parent_at, left_device)
+                    };
+                    let right_clock = if right_clocks.contains_key(&clock_name) {
+                        scoped_field_clock(right_clocks, &clock_name, right_parent_at, right_device)
+                    } else {
+                        field_clock(right_clocks, "pinnedViews", right_parent_at, right_device)
+                    };
+                    let (value, clock) = match (left_present, right_present) {
+                        (true, false) => (left_value, left_clock),
+                        (false, true) => (right_value, right_clock),
+                        _ => choose_clocked_json(
+                            left_value,
+                            left_clock,
+                            left_parent_at,
+                            right_value,
+                            right_clock,
+                            right_parent_at,
+                        ),
+                    };
+                    if !value.is_null() {
+                        merged_views.insert(scope.clone(), value);
+                    }
+                    clocks.insert(clock_name, clock);
+                }
+                result_map.insert((*field).to_string(), Value::Object(merged_views));
+                clocks.insert(
+                    (*field).to_string(),
+                    choose_clocked_json(
+                        left_map
+                            .and_then(|map| map.get(*field))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        field_clock(left_clocks, field, left_parent_at, left_device),
+                        left_parent_at,
+                        right_map
+                            .and_then(|map| map.get(*field))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        field_clock(right_clocks, field, right_parent_at, right_device),
+                        right_parent_at,
+                    )
+                    .1,
+                );
+                continue;
+            }
+        }
+        let left_value = left_map
+            .and_then(|map| map.get(*field))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let right_value = right_map
+            .and_then(|map| map.get(*field))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let (value, clock) = choose_clocked_json(
+            left_value,
+            field_clock(left_clocks, field, left_parent_at, left_device),
+            left_parent_at,
+            right_value,
+            field_clock(right_clocks, field, right_parent_at, right_device),
+            right_parent_at,
+        );
+        result_map.insert((*field).to_string(), value);
+        clocks.insert((*field).to_string(), clock);
+    }
+    result_map.insert(
+        "fieldClocks".into(),
+        serde_json::to_value(clocks).unwrap_or_else(|_| Value::Object(Map::new())),
+    );
+}
+
+fn stamp_entity_fields<T: serde::Serialize>(
+    before: Option<&T>,
+    after: &T,
+    clocks: &mut BTreeMap<String, FieldClock>,
+    fields: &[&str],
+    now_ms: i64,
+    device_name: &str,
+) {
+    let before_value = before.and_then(|value| serde_json::to_value(value).ok());
+    let after_value = serde_json::to_value(&*after).unwrap_or(Value::Null);
+    let before_map = before_value.as_ref().and_then(Value::as_object);
+    let after_map = after_value.as_object();
+    for field in fields {
+        let changed =
+            before_map.and_then(|map| map.get(*field)) != after_map.and_then(|map| map.get(*field));
+        if !changed {
+            continue;
+        }
+        let old_clock = before
+            .and_then(|value| serde_json::to_value(value).ok())
+            .and_then(|value| value.get("fieldClocks").cloned())
+            .and_then(|value| value.get(*field).cloned())
+            .and_then(|value| serde_json::from_value::<FieldClock>(value).ok());
+        let current_clock = clocks.get(*field);
+        if current_clock.is_none() || current_clock == old_clock.as_ref() {
+            clocks.insert(
+                (*field).to_string(),
+                FieldClock {
+                    updated_at_ms: now_ms,
+                    device_name: device_name.to_string(),
+                },
+            );
+            if *field == "pinnedViews" {
+                let before_views = before_map
+                    .and_then(|map| map.get(*field))
+                    .and_then(Value::as_object);
+                let after_views = after_map
+                    .and_then(|map| map.get(*field))
+                    .and_then(Value::as_object);
+                let mut scopes = BTreeMap::new();
+                for scope in before_views.into_iter().flat_map(|map| map.keys()) {
+                    scopes.insert(scope.clone(), ());
+                }
+                for scope in after_views.into_iter().flat_map(|map| map.keys()) {
+                    scopes.insert(scope.clone(), ());
+                }
+                for scope in scopes.keys() {
+                    let before_value = before_views.and_then(|map| map.get(scope));
+                    let after_value = after_views.and_then(|map| map.get(scope));
+                    if before_value != after_value {
+                        clocks.insert(
+                            format!("pinnedViews.{}", scope),
+                            FieldClock {
+                                updated_at_ms: now_ms,
+                                device_name: device_name.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 在本地写入前为发生变化的附加字段补上字段时钟。
+/// 合并结果中已有不同来源时钟时会保留来源时钟，避免导入操作覆盖远端时间。
+pub fn stamp_changed_field_clocks(
+    before: &SyncPayload,
+    after: &mut SyncPayload,
+    now_ms: i64,
+    device_name: &str,
+) {
+    const ACCOUNT_FIELDS: &[&str] = &[
+        "canonicalSite",
+        "usernameAtCreate",
+        "isPinned",
+        "pinnedSortOrder",
+        "regularSortOrder",
+        "pinnedViews",
+        "isDeleted",
+        "isPermanentlyDeleted",
+        "deletedAtMs",
+        "deletedDeviceName",
+    ];
+    const FOLDER_FIELDS: &[&str] = &[
+        "name",
+        "matchedSites",
+        "autoAddMatchingSites",
+        "isDeleted",
+        "isPermanentlyDeleted",
+        "deletedAtMs",
+        "deletedDeviceName",
+    ];
+    const PASSKEY_FIELDS: &[&str] = &[
+        "rpId",
+        "userName",
+        "displayName",
+        "userHandleB64u",
+        "alg",
+        "privateJwk",
+        "publicJwk",
+        "hmacSecretB64u",
+        "mode",
+        "createCompatMethod",
+    ];
+    for account in &mut after.accounts {
+        let id = account.resolved_record_id();
+        let previous = before
+            .accounts
+            .iter()
+            .find(|item| item.resolved_record_id() == id)
+            .cloned()
+            .map(normalize_account_shape);
+        // 用归一化后的副本比较，避免账号原始载荷缺少 canonicalSite 等派生字段时，
+        // 把形状补齐误判成用户编辑。实际写入对象仍保留原始字段和已有时钟。
+        let normalized_after = normalize_account_shape(account.clone());
+        let mut clocks = std::mem::take(&mut account.field_clocks);
+        stamp_entity_fields(
+            previous.as_ref(),
+            &normalized_after,
+            &mut clocks,
+            ACCOUNT_FIELDS,
+            now_ms,
+            device_name,
+        );
+        account.field_clocks = clocks;
+    }
+    for folder in &mut after.folders {
+        let id = normalize_folder_id(&folder.id);
+        let previous = before
+            .folders
+            .iter()
+            .find(|item| normalize_folder_id(&item.id) == id)
+            .cloned()
+            .map(normalize_folder_shape);
+        let normalized_after = normalize_folder_shape(folder.clone());
+        let mut clocks = std::mem::take(&mut folder.field_clocks);
+        stamp_entity_fields(
+            previous.as_ref(),
+            &normalized_after,
+            &mut clocks,
+            FOLDER_FIELDS,
+            now_ms,
+            device_name,
+        );
+        folder.field_clocks = clocks;
+    }
+    for passkey in &mut after.passkeys {
+        let id = passkey.credential_id_b64u.trim();
+        let previous = before
+            .passkeys
+            .iter()
+            .find(|item| item.credential_id_b64u.trim() == id)
+            .cloned()
+            .map(normalize_passkey_shape);
+        let normalized_after = normalize_passkey_shape(passkey.clone());
+        let mut clocks = std::mem::take(&mut passkey.field_clocks);
+        stamp_entity_fields(
+            previous.as_ref(),
+            &normalized_after,
+            &mut clocks,
+            PASSKEY_FIELDS,
+            now_ms,
+            device_name,
+        );
+        passkey.field_clocks = clocks;
+    }
 }
 
 fn merge_pinned_views(
@@ -483,7 +929,7 @@ fn merge_same_account(lhs: PasswordAccount, rhs: PasswordAccount) -> PasswordAcc
             stable_uuid_from_text(&format!("{}|{}", primary.account_id, created_at_ms))
         });
 
-    PasswordAccount {
+    let mut merged = PasswordAccount {
         record_id: Some(record_id.clone()),
         id: Some(record_id),
         account_id: primary.account_id.clone(),
@@ -550,7 +996,36 @@ fn merge_same_account(lhs: PasswordAccount, rhs: PasswordAccount) -> PasswordAcc
         updated_at_ms,
         last_operated_device_name,
         created_device_name,
-    }
+        field_clocks: BTreeMap::new(),
+    };
+    let left_json = serde_json::to_value(&left).unwrap_or(Value::Null);
+    let right_json = serde_json::to_value(&right).unwrap_or(Value::Null);
+    let mut merged_json = serde_json::to_value(&merged).unwrap_or(Value::Null);
+    merge_clocked_json_fields(
+        &mut merged_json,
+        &left_json,
+        &right_json,
+        &left.field_clocks,
+        &right.field_clocks,
+        left.updated_at_ms,
+        &left.last_operated_device_name,
+        right.updated_at_ms,
+        &right.last_operated_device_name,
+        &[
+            "canonicalSite",
+            "usernameAtCreate",
+            "isPinned",
+            "pinnedSortOrder",
+            "regularSortOrder",
+            "pinnedViews",
+            "isDeleted",
+            "isPermanentlyDeleted",
+            "deletedAtMs",
+            "deletedDeviceName",
+        ],
+    );
+    merged = serde_json::from_value(merged_json).unwrap_or(merged);
+    merged
 }
 
 fn merge_same_passkey(lhs: Passkey, rhs: Passkey) -> Passkey {
@@ -598,7 +1073,7 @@ fn merge_same_passkey(lhs: Passkey, rhs: Passkey) -> Passkey {
         -7
     };
 
-    Passkey {
+    let mut merged = Passkey {
         credential_id_b64u: if !newer.credential_id_b64u.is_empty() {
             newer.credential_id_b64u.clone()
         } else {
@@ -685,7 +1160,36 @@ fn merge_same_passkey(lhs: Passkey, rhs: Passkey) -> Passkey {
         } else {
             String::new()
         },
-    }
+        field_clocks: BTreeMap::new(),
+    };
+    let left_json = serde_json::to_value(&left).unwrap_or(Value::Null);
+    let right_json = serde_json::to_value(&right).unwrap_or(Value::Null);
+    let mut merged_json = serde_json::to_value(&merged).unwrap_or(Value::Null);
+    merge_clocked_json_fields(
+        &mut merged_json,
+        &left_json,
+        &right_json,
+        &left.field_clocks,
+        &right.field_clocks,
+        left_updated,
+        "passkey",
+        right_updated,
+        "passkey",
+        &[
+            "rpId",
+            "userName",
+            "displayName",
+            "userHandleB64u",
+            "alg",
+            "privateJwk",
+            "publicJwk",
+            "hmacSecretB64u",
+            "mode",
+            "createCompatMethod",
+        ],
+    );
+    merged = serde_json::from_value(merged_json).unwrap_or(merged);
+    merged
 }
 
 fn merge_same_folder(lhs: Folder, rhs: Folder) -> Folder {
@@ -745,13 +1249,13 @@ fn merge_same_folder(lhs: Folder, rhs: Folder) -> Folder {
         };
 
     if id == FIXED_NEW_ACCOUNT_FOLDER_ID {
-        return Folder {
+        let merged = Folder {
             id,
             name: FIXED_NEW_ACCOUNT_FOLDER_NAME.to_string(),
             matched_sites: if right_updated_at >= left_updated_at {
-                right.matched_sites
+                right.matched_sites.clone()
             } else {
-                left.matched_sites
+                left.matched_sites.clone()
             },
             auto_add_matching_sites: if right_updated_at >= left_updated_at {
                 right.auto_add_matching_sites
@@ -775,7 +1279,9 @@ fn merge_same_folder(lhs: Folder, rhs: Folder) -> Folder {
             },
             created_at_ms: left.created_at_ms.min(right.created_at_ms),
             updated_at_ms: left_updated_at.max(right_updated_at),
+            field_clocks: BTreeMap::new(),
         };
+        return finish_folder_merge(merged, &left, &right, left_updated_at, right_updated_at);
     }
 
     let left_name = left.name.trim().to_string();
@@ -793,13 +1299,13 @@ fn merge_same_folder(lhs: Folder, rhs: Folder) -> Folder {
         name = left_name;
     }
 
-    Folder {
+    let merged = Folder {
         id,
         name,
         matched_sites: if right_updated_at > left_updated_at {
-            right.matched_sites
+            right.matched_sites.clone()
         } else {
-            left.matched_sites
+            left.matched_sites.clone()
         },
         auto_add_matching_sites: if right_updated_at > left_updated_at {
             right.auto_add_matching_sites
@@ -827,7 +1333,39 @@ fn merge_same_folder(lhs: Folder, rhs: Folder) -> Folder {
         },
         created_at_ms: left.created_at_ms.min(right.created_at_ms),
         updated_at_ms: left_updated_at.max(right_updated_at),
-    }
+        field_clocks: BTreeMap::new(),
+    };
+    finish_folder_merge(merged, &left, &right, left_updated_at, right_updated_at)
+}
+
+fn finish_folder_merge(
+    mut merged: Folder,
+    left: &Folder,
+    right: &Folder,
+    left_updated_at: i64,
+    right_updated_at: i64,
+) -> Folder {
+    let left_json = serde_json::to_value(left).unwrap_or(Value::Null);
+    let right_json = serde_json::to_value(right).unwrap_or(Value::Null);
+    let mut merged_json = serde_json::to_value(&merged).unwrap_or(Value::Null);
+    merge_clocked_json_fields(
+        &mut merged_json,
+        &left_json,
+        &right_json,
+        &left.field_clocks,
+        &right.field_clocks,
+        left_updated_at,
+        &left.regular_order_updated_device_name,
+        right_updated_at,
+        &right.regular_order_updated_device_name,
+        if merged.id == FIXED_NEW_ACCOUNT_FOLDER_ID {
+            &["matchedSites", "autoAddMatchingSites"]
+        } else {
+            &["name", "matchedSites", "autoAddMatchingSites"]
+        },
+    );
+    merged = serde_json::from_value(merged_json).unwrap_or(merged);
+    merged
 }
 
 pub fn merge_account_collections(
@@ -934,6 +1472,7 @@ pub fn merge_folder_collections(local: Vec<Folder>, remote: Vec<Folder>) -> Vec<
                 deleted_device_name: existing.deleted_device_name,
                 created_at_ms: existing.created_at_ms,
                 updated_at_ms: existing.updated_at_ms,
+                field_clocks: existing.field_clocks,
             },
         );
     } else {
@@ -1301,11 +1840,14 @@ fn normalize_regular_order(
 #[cfg(test)]
 mod order_tests {
     use super::{
-        apply_folder_order, merge_account_collections, merge_sync_payloads,
-        normalize_all_regular_order, normalize_folder_regular_order,
-        normalize_folder_regular_orders,
+        apply_folder_order, merge_account_collections, merge_folder_collections,
+        merge_passkey_collections, merge_sync_payloads, normalize_all_regular_order,
+        normalize_folder_regular_order, normalize_folder_regular_orders,
     };
-    use crate::v2::{Folder, PasswordAccount, SyncPayload, FIXED_NEW_ACCOUNT_FOLDER_ID};
+    use crate::v2::{
+        FieldClock, Folder, Passkey, PasswordAccount, SyncPayload, FIXED_NEW_ACCOUNT_FOLDER_ID,
+    };
+    use std::collections::BTreeMap;
 
     fn account(id: &str, folders: &[&str]) -> PasswordAccount {
         PasswordAccount {
@@ -1552,5 +2094,166 @@ mod order_tests {
         );
         assert_eq!(folders[0].regular_account_ids, vec![active]);
         assert!(folders[1].regular_account_ids.is_empty());
+    }
+
+    #[test]
+    fn extra_fields_merge_by_independent_field_clocks() {
+        let id = "00000000-0000-0000-0000-000000000099";
+        let mut left_clocks = BTreeMap::new();
+        left_clocks.insert(
+            "isPinned".into(),
+            FieldClock {
+                updated_at_ms: 100,
+                device_name: "A".into(),
+            },
+        );
+        left_clocks.insert(
+            "name".into(),
+            FieldClock {
+                updated_at_ms: 100,
+                device_name: "A".into(),
+            },
+        );
+        let left = PasswordAccount {
+            record_id: Some(id.into()),
+            id: Some(id.into()),
+            account_id: "same".into(),
+            is_pinned: true,
+            field_clocks: left_clocks,
+            ..Default::default()
+        };
+        let mut right_clocks = BTreeMap::new();
+        right_clocks.insert(
+            "isPinned".into(),
+            FieldClock {
+                updated_at_ms: 90,
+                device_name: "B".into(),
+            },
+        );
+        right_clocks.insert(
+            "regularSortOrder".into(),
+            FieldClock {
+                updated_at_ms: 200,
+                device_name: "B".into(),
+            },
+        );
+        let right = PasswordAccount {
+            record_id: Some(id.into()),
+            id: Some(id.into()),
+            account_id: "same".into(),
+            is_pinned: false,
+            regular_sort_order: Some(7),
+            field_clocks: right_clocks,
+            ..Default::default()
+        };
+        let merged = merge_account_collections(vec![left], vec![right]);
+        assert!(merged[0].is_pinned);
+        assert_eq!(merged[0].regular_sort_order, Some(7));
+        assert_eq!(merged[0].field_clocks["isPinned"].updated_at_ms, 100);
+        assert_eq!(
+            merged[0].field_clocks["regularSortOrder"].updated_at_ms,
+            200
+        );
+
+        let left_views = PasswordAccount {
+            record_id: Some(id.into()),
+            id: Some(id.into()),
+            account_id: "same-views".into(),
+            pinned_views: Some(serde_json::json!({"local": {"visible": true}})),
+            updated_at_ms: 100,
+            field_clocks: BTreeMap::from([(
+                "pinnedViews".into(),
+                FieldClock {
+                    updated_at_ms: 100,
+                    device_name: "A".into(),
+                },
+            )]),
+            ..Default::default()
+        };
+        let right_views = PasswordAccount {
+            record_id: Some(id.into()),
+            id: Some(id.into()),
+            account_id: "same-views".into(),
+            pinned_views: Some(serde_json::json!({"folder": {"visible": false}})),
+            updated_at_ms: 200,
+            field_clocks: BTreeMap::from([(
+                "pinnedViews".into(),
+                FieldClock {
+                    updated_at_ms: 200,
+                    device_name: "B".into(),
+                },
+            )]),
+            ..Default::default()
+        };
+        let merged_views = merge_account_collections(vec![left_views], vec![right_views]);
+        let views = merged_views[0]
+            .pinned_views
+            .as_ref()
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert!(views.contains_key("local"));
+        assert!(views.contains_key("folder"));
+
+        let folder_left = Folder {
+            id: "folder".into(),
+            name: "旧名称".into(),
+            field_clocks: BTreeMap::from([(
+                "name".into(),
+                FieldClock {
+                    updated_at_ms: 100,
+                    device_name: "A".into(),
+                },
+            )]),
+            ..Default::default()
+        };
+        let folder_right = Folder {
+            id: "folder".into(),
+            name: "新名称".into(),
+            field_clocks: BTreeMap::from([(
+                "name".into(),
+                FieldClock {
+                    updated_at_ms: 200,
+                    device_name: "B".into(),
+                },
+            )]),
+            ..Default::default()
+        };
+        let folders = merge_folder_collections(vec![folder_left], vec![folder_right]);
+        assert_eq!(
+            folders
+                .iter()
+                .find(|item| item.id == "folder")
+                .unwrap()
+                .name,
+            "新名称"
+        );
+
+        let passkey_left = Passkey {
+            credential_id_b64u: "cred".into(),
+            rp_id: "left.example".into(),
+            field_clocks: BTreeMap::from([(
+                "rpId".into(),
+                FieldClock {
+                    updated_at_ms: 100,
+                    device_name: "A".into(),
+                },
+            )]),
+            ..Default::default()
+        };
+        let passkey_right = Passkey {
+            credential_id_b64u: "cred".into(),
+            rp_id: "right.example".into(),
+            field_clocks: BTreeMap::from([(
+                "rpId".into(),
+                FieldClock {
+                    updated_at_ms: 200,
+                    device_name: "B".into(),
+                },
+            )]),
+            ..Default::default()
+        };
+        let passkeys = merge_passkey_collections(vec![passkey_left], vec![passkey_right]);
+        assert_eq!(passkeys[0].rp_id, "right.example");
     }
 }

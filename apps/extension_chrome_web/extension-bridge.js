@@ -351,6 +351,7 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
         deviceName: store.data.deviceName || "Chrome",
       });
       store.data.accounts = aliasResult.accounts;
+      stampChangedFieldClocks(before, store.data, now(), store.data.deviceName || "Chrome");
       const after = clone(store.data);
       if (JSON.stringify(before) !== JSON.stringify(after)) {
         // 每条撤销只保存变更前的单份快照（而非 before+after 双份全库），将撤销栈存储占用减半。
@@ -408,6 +409,44 @@ import { softDeleteAccount, permanentlyDeleteAccount, permanentlyDeleteFolder, r
   };
   const markFolderRelation = (account, folderId, isDeleted, updatedAtMs, deviceName) => {
     markFolderMembership(account, folderId, isDeleted, updatedAtMs, deviceName);
+  };
+  // 为扩展本地变更补齐附加属性字段时钟；导入合并已有来源时钟时予以保留。
+  const stampChangedFieldClocks = (before, after, updatedAtMs, deviceName) => {
+    const fields = {
+      accounts: ["canonicalSite", "usernameAtCreate", "isPinned", "pinnedSortOrder", "regularSortOrder", "pinnedViews", "isDeleted", "isPermanentlyDeleted", "deletedAtMs", "deletedDeviceName"],
+      folders: ["name", "matchedSites", "autoAddMatchingSites", "isDeleted", "isPermanentlyDeleted", "deletedAtMs", "deletedDeviceName"],
+      passkeys: ["rpId", "userName", "displayName", "userHandleB64u", "alg", "privateJwk", "publicJwk", "hmacSecretB64u", "mode", "createCompatMethod"],
+    };
+    const keyOf = (kind, item) => kind === "accounts"
+      ? String(item.recordId || item.id || item.accountId || "").toLowerCase()
+      : kind === "folders"
+        ? String(item.id || "").toLowerCase()
+        : String(item.credentialIdB64u || "").trim();
+    const equal = (left, right) => JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
+    for (const kind of Object.keys(fields)) {
+      const oldMap = new Map((before?.[kind] || []).map((item) => [keyOf(kind, item), item]));
+      for (const item of after?.[kind] || []) {
+        const old = oldMap.get(keyOf(kind, item));
+        item.fieldClocks = { ...(item.fieldClocks || item.field_clocks || {}) };
+        for (const field of fields[kind]) {
+          if (equal(old?.[field], item[field])) continue;
+          const oldClock = old?.fieldClocks?.[field] || old?.field_clocks?.[field];
+          const currentClock = item.fieldClocks[field];
+          if (!currentClock || equal(currentClock, oldClock)) {
+            item.fieldClocks[field] = { updatedAtMs, deviceName };
+            if (field === "pinnedViews") {
+              const oldViews = old?.pinnedViews && typeof old.pinnedViews === "object" && !Array.isArray(old.pinnedViews) ? old.pinnedViews : {};
+              const newViews = item.pinnedViews && typeof item.pinnedViews === "object" && !Array.isArray(item.pinnedViews) ? item.pinnedViews : {};
+              for (const scope of new Set([...Object.keys(oldViews), ...Object.keys(newViews)])) {
+                if (!equal(oldViews[scope], newViews[scope])) {
+                  item.fieldClocks[`pinnedViews.${scope}`] = { updatedAtMs, deviceName };
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   };
   const removeFromOrders = (data, accountId) => {
     data.allRegularAccountIds = data.allRegularAccountIds.filter((item) => !sameId(item, accountId));

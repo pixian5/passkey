@@ -3468,10 +3468,44 @@ fn write_collections(
         }
         write_business_revision(conn, current_rev + 1)?;
     }
-    if let Some(accounts) = accounts {
+    let mut stamped_accounts = accounts.map(|items| items.to_vec());
+    let mut stamped_folders = folders.map(|items| items.to_vec());
+    let mut stamped_passkeys = passkeys.map(|items| items.to_vec());
+    if stamped_accounts.is_some() || stamped_folders.is_some() || stamped_passkeys.is_some() {
+        let mut before = pass_merge::v2::SyncPayload::default();
+        let mut after = pass_merge::v2::SyncPayload::default();
+        if let Some(items) = &stamped_accounts {
+            before.accounts = load_accounts(conn)?;
+            after.accounts = items.clone();
+        }
+        if let Some(items) = &stamped_folders {
+            before.folders = load_folders(conn)?;
+            after.folders = items.clone();
+        }
+        if let Some(items) = &stamped_passkeys {
+            before.passkeys = load_passkeys(conn)?;
+            after.passkeys = items.clone();
+        }
+        pass_merge::v2::stamp_changed_field_clocks(
+            &before,
+            &mut after,
+            now_ms(),
+            &load_device_name(conn)?,
+        );
+        if stamped_accounts.is_some() {
+            stamped_accounts = Some(after.accounts);
+        }
+        if stamped_folders.is_some() {
+            stamped_folders = Some(after.folders);
+        }
+        if stamped_passkeys.is_some() {
+            stamped_passkeys = Some(after.passkeys);
+        }
+    }
+    if let Some(accounts) = stamped_accounts.as_deref() {
         save_accounts(conn, accounts)?;
     }
-    if let Some(folders) = folders {
+    if let Some(folders) = stamped_folders.as_deref() {
         save_folders(conn, folders)?;
     }
     if let Some(all_order) = all_order {
@@ -3480,7 +3514,7 @@ fn write_collections(
     if let Some(folder_order) = folder_order {
         save_folder_order(conn, folder_order)?;
     }
-    if let Some(passkeys) = passkeys {
+    if let Some(passkeys) = stamped_passkeys.as_deref() {
         save_passkeys(conn, passkeys)?;
     }
     Ok(())

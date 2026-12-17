@@ -135,6 +135,163 @@ function newerField(
     : { value: rightValue, updatedAtMs: rightUpdated, deviceName: asString(rhsDeviceName) };
 }
 
+// 合并通用字段时钟。字段时钟存放在实体的 fieldClocks 映射中，
+// 旧数据没有该映射时回退到实体级更新时间，保证历史数据仍可合并。
+function fieldClock(entity, fieldName) {
+  const snakeName = fieldName.replace(/[A-Z]/g, (letter) => "_" + letter.toLowerCase());
+  const raw = entity?.fieldClocks?.[fieldName]
+    || entity?.fieldClocks?.[snakeName]
+    || entity?.field_clocks?.[fieldName]
+    || entity?.field_clocks?.[snakeName]
+    || {};
+  return {
+    updatedAtMs: asNumber(raw.updatedAtMs ?? raw.updated_at_ms ?? entity?.updatedAtMs ?? entity?.createdAtMs),
+    deviceName: asString(raw.deviceName ?? raw.device_name ?? entity?.lastOperatedDeviceName).trim() || DEFAULT_DEVICE_NAME,
+  };
+}
+
+function cloneFieldValue(value) {
+  if (value == null || typeof value !== "object") return value;
+  return JSON.parse(JSON.stringify(value));
+}
+
+function stableFieldValue(value) {
+  if (value === undefined) return "__undefined__";
+  const canonical = (item) => {
+    if (Array.isArray(item)) return item.map(canonical);
+    if (item && typeof item === "object") {
+      return Object.fromEntries(Object.keys(item).sort().map((key) => [key, canonical(item[key])]));
+    }
+    return item;
+  };
+  try {
+    return JSON.stringify(canonical(value));
+  } catch {
+    return String(value);
+  }
+}
+
+// 与 Rust 合并核心保持一致：并发时间相同时，空值不会擦除已有值。
+function emptyFieldValue(value) {
+  return value == null
+    || value === ""
+    || (Array.isArray(value) && value.length === 0)
+    || (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0);
+}
+
+function newerClockedField(left, right, fieldName) {
+  return chooseClockedValues(
+    left?.[fieldName],
+    fieldClock(left, fieldName),
+    asNumber(left?.updatedAtMs || left?.createdAtMs),
+    right?.[fieldName],
+    fieldClock(right, fieldName),
+    asNumber(right?.updatedAtMs || right?.createdAtMs),
+  );
+}
+
+function chooseClockedValues(leftValue, leftClock, leftParentAt, rightValue, rightClock, rightParentAt) {
+  if (leftClock.updatedAtMs > rightClock.updatedAtMs) {
+    return { value: cloneFieldValue(leftValue), clock: leftClock };
+  }
+  if (rightClock.updatedAtMs > leftClock.updatedAtMs) {
+    return { value: cloneFieldValue(rightValue), clock: rightClock };
+  }
+  if (stableFieldValue(leftValue) === stableFieldValue(rightValue)) {
+    return stableTieValue(leftClock.deviceName) >= stableTieValue(rightClock.deviceName)
+      ? { value: cloneFieldValue(leftValue), clock: leftClock }
+      : { value: cloneFieldValue(rightValue), clock: rightClock };
+  }
+  if (emptyFieldValue(leftValue) && !emptyFieldValue(rightValue)) {
+    return { value: cloneFieldValue(rightValue), clock: rightClock };
+  }
+  if (emptyFieldValue(rightValue) && !emptyFieldValue(leftValue)) {
+    return { value: cloneFieldValue(leftValue), clock: leftClock };
+  }
+  if (leftParentAt > rightParentAt) {
+    return { value: cloneFieldValue(leftValue), clock: leftClock };
+  }
+  if (rightParentAt > leftParentAt) {
+    return { value: cloneFieldValue(rightValue), clock: rightClock };
+  }
+  const leftDevice = stableTieValue(leftClock.deviceName);
+  const rightDevice = stableTieValue(rightClock.deviceName);
+  if (leftDevice !== rightDevice) {
+    return leftDevice > rightDevice
+      ? { value: cloneFieldValue(leftValue), clock: leftClock }
+      : { value: cloneFieldValue(rightValue), clock: rightClock };
+  }
+  const leftStable = stableFieldValue(leftValue);
+  const rightStable = stableFieldValue(rightValue);
+  return leftStable >= rightStable
+    ? { value: cloneFieldValue(leftValue), clock: leftClock }
+    : { value: cloneFieldValue(rightValue), clock: rightClock };
+}
+
+function mergePinnedViewsField(left, right) {
+  const leftViews = left?.pinnedViews && typeof left.pinnedViews === "object" && !Array.isArray(left.pinnedViews) ? left.pinnedViews : {};
+  const rightViews = right?.pinnedViews && typeof right.pinnedViews === "object" && !Array.isArray(right.pinnedViews) ? right.pinnedViews : {};
+  const scopes = [...new Set([...Object.keys(leftViews), ...Object.keys(rightViews)])].sort();
+  const value = {};
+  const clocks = {};
+  for (const scope of scopes) {
+    const leftPresent = Object.prototype.hasOwnProperty.call(leftViews, scope);
+    const rightPresent = Object.prototype.hasOwnProperty.call(rightViews, scope);
+    const clockName = `pinnedViews.${scope}`;
+    const leftClock = left?.fieldClocks?.[clockName] || left?.field_clocks?.[clockName]
+      ? fieldClock(left, clockName)
+      : fieldClock(left, "pinnedViews");
+    const rightClock = right?.fieldClocks?.[clockName] || right?.field_clocks?.[clockName]
+      ? fieldClock(right, clockName)
+      : fieldClock(right, "pinnedViews");
+    const winner = leftPresent && !rightPresent
+      ? { value: cloneFieldValue(leftViews[scope]), clock: leftClock }
+      : !leftPresent && rightPresent
+        ? { value: cloneFieldValue(rightViews[scope]), clock: rightClock }
+        : chooseClockedValues(
+          leftViews[scope], leftClock, asNumber(left?.updatedAtMs || left?.createdAtMs),
+          rightViews[scope], rightClock, asNumber(right?.updatedAtMs || right?.createdAtMs),
+        );
+    if (winner.value !== undefined && winner.value !== null) value[scope] = winner.value;
+    clocks[clockName] = winner.clock;
+  }
+  clocks.pinnedViews = chooseClockedValues(
+    left?.pinnedViews, fieldClock(left, "pinnedViews"), asNumber(left?.updatedAtMs || left?.createdAtMs),
+    right?.pinnedViews, fieldClock(right, "pinnedViews"), asNumber(right?.updatedAtMs || right?.createdAtMs),
+  ).clock;
+  return { value: scopes.length ? value : null, clocks };
+}
+
+function mergeFieldClocks(left, right, fields = []) {
+  const merged = {};
+  const names = new Set([
+    ...Object.keys(left?.fieldClocks || left?.field_clocks || {}),
+    ...Object.keys(right?.fieldClocks || right?.field_clocks || {}),
+    ...fields,
+  ]);
+  for (const fieldName of [...names].sort()) {
+    const leftExplicit = left?.fieldClocks?.[fieldName] || left?.field_clocks?.[fieldName];
+    const rightExplicit = right?.fieldClocks?.[fieldName] || right?.field_clocks?.[fieldName];
+    if (leftExplicit && !rightExplicit) {
+      merged[fieldName] = fieldClock(left, fieldName);
+      continue;
+    }
+    if (rightExplicit && !leftExplicit) {
+      merged[fieldName] = fieldClock(right, fieldName);
+      continue;
+    }
+    const leftClock = fieldClock(left, fieldName);
+    const rightClock = fieldClock(right, fieldName);
+    const winner = leftClock.updatedAtMs > rightClock.updatedAtMs
+      || (leftClock.updatedAtMs === rightClock.updatedAtMs
+        && stableTieValue(leftClock.deviceName) >= stableTieValue(rightClock.deviceName))
+      ? leftClock
+      : rightClock;
+    if (winner.updatedAtMs || winner.deviceName) merged[fieldName] = winner;
+  }
+  return merged;
+}
+
 function mergeFolderMembershipStates(left, right) {
   const collect = (account) => {
     const states = account?.folderMembershipStates && typeof account.folderMembershipStates === "object"
@@ -273,6 +430,21 @@ function mergeSameAccount(lhs, rhs, h) {
     right.noteUpdatedDeviceName,
     right.updatedAtMs
   );
+  const accountClockedNames = [
+    "canonicalSite", "usernameAtCreate", "isPinned", "pinnedSortOrder",
+    "regularSortOrder", "pinnedViews",
+  ];
+  const accountClockedFields = Object.fromEntries(accountClockedNames.map((fieldName) => [
+    fieldName,
+    newerClockedField(left, right, fieldName),
+  ]));
+  const pinnedViewsField = mergePinnedViewsField(left, right);
+  accountClockedFields.pinnedViews = { value: pinnedViewsField.value, clock: pinnedViewsField.clocks.pinnedViews };
+  const accountFieldClocks = mergeFieldClocks(left, right, accountClockedNames);
+  for (const fieldName of accountClockedNames) {
+    accountFieldClocks[fieldName] = accountClockedFields[fieldName].clock;
+  }
+  Object.assign(accountFieldClocks, pinnedViewsField.clocks);
 
   const passkeyLinkStates = mergeRelationStates(left, right, "passkeyLinkStates", left.passkeyCredentialIds, right.passkeyCredentialIds, (id) => asString(id).trim());
   const mergedPasskeyIds = h.normalizePasskeyCredentialIds(Object.entries(passkeyLinkStates).filter(([, state]) => !state.isDeleted).map(([id]) => id));
@@ -355,19 +527,15 @@ function mergeSameAccount(lhs, rhs, h) {
       || right.recordId
       || h.stableUuidFromText(`${primary.accountId}|${createdAtMs}`),
     accountId: primary.accountId,
-    canonicalSite,
-    usernameAtCreate,
-    isPinned: Boolean(newerAccount.isPinned),
-    pinnedSortOrder: newerAccount.pinnedSortOrder == null ? null : asNumber(newerAccount.pinnedSortOrder),
-    regularSortOrder: newerAccount.regularSortOrder == null ? null : asNumber(newerAccount.regularSortOrder),
-    // Pinned state is synchronized per view scope. Keep views that only exist
-    // on one side, while the newer account wins when both sides edited the
-    // same scope.
-    pinnedViews: mergePinnedViews(
-      left.pinnedViews,
-      right.pinnedViews,
-      newerAccount === right
-    ),
+    canonicalSite: asString(accountClockedFields.canonicalSite.value).trim() || canonicalSite,
+    usernameAtCreate: asString(accountClockedFields.usernameAtCreate.value).trim() || usernameAtCreate,
+    isPinned: Boolean(accountClockedFields.isPinned.value),
+    pinnedSortOrder: accountClockedFields.pinnedSortOrder.value == null ? null : asNumber(accountClockedFields.pinnedSortOrder.value),
+    regularSortOrder: accountClockedFields.regularSortOrder.value == null ? null : asNumber(accountClockedFields.regularSortOrder.value),
+    pinnedViews: accountClockedFields.pinnedViews.value == null
+      ? null
+      : cloneFieldValue(accountClockedFields.pinnedViews.value),
+    fieldClocks: accountFieldClocks,
     folderId: mergedFolderIds[0] || (newerAccount.folderId == null ? null : h.normalizeFolderId(newerAccount.folderId)),
     folderIds: mergedFolderIds,
     folderMembershipStates,
@@ -419,30 +587,40 @@ function mergeSamePasskey(lhs, rhs, h) {
     : asString(right.deletedDeviceName).trim();
   const newer = leftUpdated >= rightUpdated ? left : right;
   const older = newer === left ? right : left;
+  const passkeyClockedNames = [
+    "rpId", "userName", "displayName", "userHandleB64u", "alg", "privateJwk",
+    "publicJwk", "hmacSecretB64u", "mode", "createCompatMethod",
+  ];
+  const passkeyClockedFields = Object.fromEntries(passkeyClockedNames.map((fieldName) => [
+    fieldName,
+    newerClockedField(left, right, fieldName),
+  ]));
+  const passkeyFieldClocks = mergeFieldClocks(left, right, passkeyClockedNames);
+  for (const fieldName of passkeyClockedNames) {
+    passkeyFieldClocks[fieldName] = passkeyClockedFields[fieldName].clock;
+  }
   const resolvedAlg = asNumber(newer.alg || older.alg || -7);
 
   return {
     credentialIdB64u: newer.credentialIdB64u || older.credentialIdB64u,
-    rpId: newer.rpId || older.rpId,
-    userName: newer.userName || older.userName,
-    displayName: newer.displayName || older.displayName,
-    userHandleB64u: newer.userHandleB64u || older.userHandleB64u,
-    alg: asNumber(newer.alg || older.alg || -7),
+    rpId: asString(passkeyClockedFields.rpId.value),
+    userName: asString(passkeyClockedFields.userName.value),
+    displayName: asString(passkeyClockedFields.displayName.value),
+    userHandleB64u: asString(passkeyClockedFields.userHandleB64u.value),
+    alg: asNumber(passkeyClockedFields.alg.value ?? -7),
     signCount: Math.max(asNumber(left.signCount), asNumber(right.signCount)),
     backupEligible: Boolean(left.backupEligible || right.backupEligible),
     backupState: Boolean(left.backupEligible || right.backupEligible)
       && Boolean(left.backupState || right.backupState),
-    privateJwk: newer.privateJwk || older.privateJwk || null,
-    publicJwk: newer.publicJwk || older.publicJwk || null,
-    hmacSecretB64u: newer.hmacSecretB64u || older.hmacSecretB64u || null,
+    privateJwk: passkeyClockedFields.privateJwk.value ?? null,
+    publicJwk: passkeyClockedFields.publicJwk.value ?? null,
+    hmacSecretB64u: passkeyClockedFields.hmacSecretB64u.value ?? null,
     createdAtMs: Math.min(asNumber(left.createdAtMs), asNumber(right.createdAtMs)),
     updatedAtMs: Math.max(leftUpdated, rightUpdated),
     lastUsedAtMs: Math.max(asNumber(left.lastUsedAtMs), asNumber(right.lastUsedAtMs)) || null,
-    mode: newer.mode || older.mode || "managed",
-    createCompatMethod: h.normalizePasskeyCreateCompatMethod(
-      newer.createCompatMethod || older.createCompatMethod,
-      resolvedAlg
-    ),
+    mode: asString(passkeyClockedFields.mode.value || "managed"),
+    createCompatMethod: h.normalizePasskeyCreateCompatMethod(asString(passkeyClockedFields.createCompatMethod.value), asNumber(passkeyClockedFields.alg.value ?? resolvedAlg)),
+    fieldClocks: passkeyFieldClocks,
     isDeleted: keepDeleted,
     isPermanentlyDeleted: keepPermanentlyDeleted,
     deletedAtMs: keepDeleted ? (latestDeletedAt || Math.max(leftUpdated, rightUpdated)) : null,
@@ -478,13 +656,23 @@ function mergeSameFolder(lhs, rhs, h) {
     regularOrderUpdatedAtMs: asNumber(orderSource.regularOrderUpdatedAtMs),
     regularOrderUpdatedDeviceName: asString(orderSource.regularOrderUpdatedDeviceName).trim(),
   };
+  const folderClockedNames = ["name", "matchedSites", "autoAddMatchingSites"];
+  const folderClockedFields = Object.fromEntries(folderClockedNames.map((fieldName) => [
+    fieldName,
+    newerClockedField(left, right, fieldName),
+  ]));
+  const folderFieldClocks = mergeFieldClocks(left, right, folderClockedNames);
+  for (const fieldName of folderClockedNames) {
+    folderFieldClocks[fieldName] = folderClockedFields[fieldName].clock;
+  }
   if (id === h.fixedNewAccountFolderId) {
     return {
       id,
       name: h.fixedNewAccountFolderName,
       ...regularOrderFields,
-      matchedSites: rightUpdatedAt >= leftUpdatedAt ? right.matchedSites || [] : left.matchedSites || [],
-      autoAddMatchingSites: rightUpdatedAt >= leftUpdatedAt ? Boolean(right.autoAddMatchingSites) : Boolean(left.autoAddMatchingSites),
+      matchedSites: Array.isArray(folderClockedFields.matchedSites.value) ? cloneFieldValue(folderClockedFields.matchedSites.value) : [],
+      autoAddMatchingSites: Boolean(folderClockedFields.autoAddMatchingSites.value),
+      fieldClocks: folderFieldClocks,
       isDeleted: keepDeleted,
       isPermanentlyDeleted: keepPermanentlyDeleted,
       deletedAtMs: keepDeleted ? (latestDeletedAt || Math.max(leftUpdatedAt, rightUpdatedAt)) : null,
@@ -505,10 +693,11 @@ function mergeSameFolder(lhs, rhs, h) {
 
   return {
     id,
-    name,
+    name: asString(folderClockedFields.name.value).trim() || name,
     ...regularOrderFields,
-    matchedSites: rightUpdatedAt > leftUpdatedAt ? right.matchedSites || [] : left.matchedSites || [],
-    autoAddMatchingSites: rightUpdatedAt > leftUpdatedAt ? Boolean(right.autoAddMatchingSites) : Boolean(left.autoAddMatchingSites),
+    matchedSites: Array.isArray(folderClockedFields.matchedSites.value) ? cloneFieldValue(folderClockedFields.matchedSites.value) : [],
+    autoAddMatchingSites: Boolean(folderClockedFields.autoAddMatchingSites.value),
+    fieldClocks: folderFieldClocks,
     isDeleted: keepDeleted,
     isPermanentlyDeleted: keepPermanentlyDeleted,
     deletedAtMs: keepDeleted ? (latestDeletedAt || Math.max(leftUpdatedAt, rightUpdatedAt)) : null,

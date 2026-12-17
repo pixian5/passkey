@@ -18,13 +18,16 @@ pub use merge::{
     apply_folder_order, merge_account_collections, merge_folder_collections,
     merge_passkey_collections, merge_sync_payloads, normalize_all_regular_order,
     normalize_folder_regular_order, normalize_folder_regular_orders, reconcile_account_folders,
+    stamp_changed_field_clocks,
 };
 pub use policy::{
     DEFAULT_DEVICE_NAME, ETLD2_SUFFIXES, FIXED_NEW_ACCOUNT_FOLDER_ID, FIXED_NEW_ACCOUNT_FOLDER_NAME,
 };
 pub use report::{SyncOperationReport, SyncSafetyStatus, SYNC_REPORT_VERSION};
 pub use safety::{evaluate_sync_safety, SyncSafetyReport};
-pub use types::{AccountFolderMembershipState, Folder, Passkey, PasswordAccount, SyncPayload};
+pub use types::{
+    AccountFolderMembershipState, FieldClock, Folder, Passkey, PasswordAccount, SyncPayload,
+};
 
 pub use mutate::{
     mark_folder_membership, permanently_delete_account, permanently_delete_folder,

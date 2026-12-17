@@ -1,7 +1,7 @@
 use super::policy::{
     DEFAULT_DEVICE_NAME, ETLD2_SUFFIXES, FIXED_NEW_ACCOUNT_FOLDER_ID, FIXED_NEW_ACCOUNT_FOLDER_NAME,
 };
-use super::types::{AccountFolderMembershipState, Folder, Passkey, PasswordAccount};
+use super::types::{AccountFolderMembershipState, FieldClock, Folder, Passkey, PasswordAccount};
 
 pub fn first_non_empty(candidates: &[&str], fallback: &str) -> String {
     for candidate in candidates {
@@ -321,7 +321,46 @@ pub fn normalize_account_shape(mut account: PasswordAccount) -> PasswordAccount 
         rekey_states(&account.folder_membership_states, normalize_folder_id);
     account.passkey_link_states =
         rekey_states(&account.passkey_link_states, |k| k.trim().to_string());
+    ensure_account_field_clocks(&mut account, &fallback_device);
     account
+}
+
+fn ensure_field_clock(
+    clocks: &mut std::collections::BTreeMap<String, FieldClock>,
+    field: &str,
+    fallback_at: i64,
+    fallback_device: &str,
+) {
+    let entry = clocks.entry(field.to_string()).or_default();
+    if entry.updated_at_ms <= 0 {
+        entry.updated_at_ms = fallback_at;
+    }
+    if entry.device_name.trim().is_empty() {
+        entry.device_name = first_non_empty(&[fallback_device], DEFAULT_DEVICE_NAME);
+    }
+}
+
+fn ensure_account_field_clocks(account: &mut PasswordAccount, fallback_device: &str) {
+    let fallback_at = account.updated_at_ms.max(account.created_at_ms);
+    for field in [
+        "canonicalSite",
+        "usernameAtCreate",
+        "isPinned",
+        "pinnedSortOrder",
+        "regularSortOrder",
+        "pinnedViews",
+        "isDeleted",
+        "isPermanentlyDeleted",
+        "deletedAtMs",
+        "deletedDeviceName",
+    ] {
+        ensure_field_clock(
+            &mut account.field_clocks,
+            field,
+            fallback_at,
+            fallback_device,
+        );
+    }
 }
 
 fn rekey_states(
@@ -395,6 +434,29 @@ pub fn normalize_folder_shape(mut folder: Folder) -> Folder {
     folder.created_at_ms = created_at_ms;
     folder.updated_at_ms = updated_at_ms;
     folder.deleted_device_name = folder.deleted_device_name.trim().to_string();
+    let fallback_device = first_non_empty(
+        &[
+            &folder.deleted_device_name,
+            &folder.regular_order_updated_device_name,
+        ],
+        DEFAULT_DEVICE_NAME,
+    );
+    for field in [
+        "name",
+        "matchedSites",
+        "autoAddMatchingSites",
+        "isDeleted",
+        "isPermanentlyDeleted",
+        "deletedAtMs",
+        "deletedDeviceName",
+    ] {
+        ensure_field_clock(
+            &mut folder.field_clocks,
+            field,
+            updated_at_ms.max(created_at_ms),
+            &fallback_device,
+        );
+    }
     folder
 }
 
@@ -421,6 +483,34 @@ pub fn normalize_passkey_shape(mut passkey: Passkey) -> Passkey {
     passkey.create_compat_method =
         normalize_passkey_create_compat_method(&passkey.create_compat_method, alg);
     passkey.deleted_device_name = passkey.deleted_device_name.trim().to_string();
+    let fallback_device = first_non_empty(&[&passkey.deleted_device_name], DEFAULT_DEVICE_NAME);
+    for field in [
+        "rpId",
+        "userName",
+        "displayName",
+        "userHandleB64u",
+        "alg",
+        "signCount",
+        "backupEligible",
+        "backupState",
+        "privateJwk",
+        "publicJwk",
+        "hmacSecretB64u",
+        "lastUsedAtMs",
+        "mode",
+        "createCompatMethod",
+        "isDeleted",
+        "isPermanentlyDeleted",
+        "deletedAtMs",
+        "deletedDeviceName",
+    ] {
+        ensure_field_clock(
+            &mut passkey.field_clocks,
+            field,
+            updated_at,
+            &fallback_device,
+        );
+    }
     passkey
 }
 
