@@ -102,7 +102,7 @@ bash scripts/test_all.sh --docker
 
 当前事实和安全边界见 [`../../docs/current-app-extension-implementation-reference-zh.md`](../../docs/current-app-extension-implementation-reference-zh.md)。
 
-Ubuntu（发行版）可参考 `pass-web.service.example`，Caddy（反向代理）可参考 `Caddyfile.example`。腾讯云当前使用原生 systemd 服务；仓库自动部署保持关闭，网页程序与静态资源在隔离验收后手动发布。每次切换前备份 data/、users.json 与 web.env 并校验压缩包；健康检查失败时恢复旧版本和备份数据。Docker 镜像发布仍由独立手动工作流控制。本次自动化和数据保护细节见[部署记录](../../docs/20261215-0922-腾讯云代码自动部署与数据保全-GPT-6.md)，安装目录和维护命令见[安装记录](../../docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)。
+Ubuntu（发行版）可参考 pass-web.service.example，Caddy（反向代理）可参考 Caddyfile.example。截至 2026 年 12 月 17 日，腾讯云运行原生 systemd 服务：主分支推送先由 pass-web-container.yml 执行隔离容器生命周期回归，再调用 deploy-development.yml 构建并部署到 $HOME/passkey-web；部署由 PASS_DEV_DEPLOY_ENABLED 控制，使用停服备份、健康检查和失败回滚。deploy-pass-web.yml 是目标为 /opt/pass 的旧 Docker 手动发布流程，不是当前生产发布入口。最新配置与 2.4.5 实际发布结果见[部署记录](../../docs/20261216-0010-恢复原生服务自动部署-GPT-6.md)，安装目录和维护命令见[安装记录](../../docs/20261213-1437-腾讯云Linux网页端安装与后台验收-GPT-6.md)。
 
 ## 后续阶段
 

@@ -1,6 +1,6 @@
 # Pass Web Docker 开发与发布设计
 
-> 文档性质：Docker 容器开发规范与早期发布设计。当前网页登录模式已支持多用户会话和 UUID 租户隔离；WebAuthn、网页管理员控制台、跨进程 CAS、多架构发布和生产自动回滚仍未实现。服务器自动部署按用户要求关闭，当前安装状态以最新验收记录为准。
+> 文档性质：Docker 容器开发规范与早期容器发布设计。当前生产服务使用腾讯云原生 systemd 发布：主分支提交先跑容器生命周期回归，再调用 deploy-development.yml 更新 $HOME/passkey-web。本文中的 /opt/pass Docker 发布流程是独立的手动容器流程，不是当前生产目标。实际工作流、变量及发布结果以[最新自动部署记录](20261216-0010-恢复原生服务自动部署-GPT-6.md)为准。当前网页登录模式已支持多用户会话和 UUID 租户隔离；其它未实现能力仍以当前事实基准核对。
 
 本文只描述 Pass Web 的 Docker/OCI 容器化方案，不描述 Ubuntu 裸机安装，也不把 Docker 当成业务层。业务规则、数据模型和同步合并规则仍由 Rust 服务与 `core/pass_core` 提供；Docker 负责构建、封装、运行、持久化和发布。
 
@@ -26,7 +26,7 @@
 - `apps/pass-web/docker-compose.yml`：单服务 Compose 和 named volume。
 - 根目录 `.dockerignore`：排除源码仓库中的构建缓存、依赖、现有 dist 和本地数据。
 - `apps/pass-web/Caddyfile.example`：反向代理模板。
-- `.github/workflows/deploy-pass-web.yml`：手动触发的历史 Docker 发布流程；项目按用户要求关闭自动部署，触发前须核对工作流与部署变量状态。
+- .github/workflows/deploy-pass-web.yml：手动触发的旧 Docker 发布流程，目标为 /opt/pass；不要将它与当前原生生产发布流程混用。
 - `/healthz`：返回服务健康状态，不需要读取保险库内容。
 - Compose 默认只绑定宿主机回环地址，并通过 `curl` 健康检查 `/healthz`。
 - Web vault 使用 AES-256-GCM；密文文件和独立密钥文件位于同一数据目录。
@@ -451,7 +451,7 @@ CI 必须验证：
                                       `-> 失败则恢复旧镜像
 ```
 
-当前工作流先在 Ubuntu runner 本地构建镜像并用 Trivy 阻断仍可修复的 HIGH/CRITICAL 漏洞；只有扫描通过后，才发布 `linux/amd64`、`linux/arm64` 镜像并记录不可变 digest，同时生成 SBOM/provenance，避免先污染 `latest` 再报告扫描失败。部署仅在仓库变量 `PASS_WEB_DEPLOY_ENABLED=true` 时执行：部署前备份现有 `/data` named volume，拉取已验证 digest，健康检查失败时恢复上一镜像。未启用该变量时，镜像发布任务仍可运行，但不能宣称已部署 Ubuntu 服务器。
+旧 Docker 工作流会先构建镜像并扫描 HIGH/CRITICAL 漏洞，再发布多架构镜像；其 /opt/pass 部署仍受 PASS_WEB_DEPLOY_ENABLED 控制，并通过数据卷备份和健康检查回退。该段只说明手动触发的容器发布流程。当前腾讯云生产部署由主分支触发 pass-web-container.yml，回归通过后调用 deploy-development.yml，使用 PASS_DEV_DEPLOY_ENABLED 部署原生服务；不能把容器镜像发布或该旧变量当成生产部署状态。
 
 ## 13. 安全基线
 
