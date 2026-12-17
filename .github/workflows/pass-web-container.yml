@@ -51,6 +51,10 @@ jobs:
           cargo test --manifest-path apps/pass-web/Cargo.toml --locked
       - name: 合成数据性能与备份还原基线
         run: cargo test --manifest-path apps/pass-web/Cargo.toml --release --locked synthetic_vault_performance_and_restore_baseline -- --ignored --nocapture
+      - name: 满历史可用性扫描性能基线
+        run: cargo test --manifest-path apps/pass-web/Cargo.toml --release --locked history_availability_scan_full_history_baseline -- --ignored --nocapture
+      - name: 发布备份与失败回滚隔离回归
+        run: bash scripts/test_deploy_pass_web_release.sh
       - name: 验证容器启动和数据恢复
         run: |
           export PASS_WEB_BROWSER_MODULE="$RUNNER_TEMP/pass-web-browser/node_modules/playwright-core/index.mjs"

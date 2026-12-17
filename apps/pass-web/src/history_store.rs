@@ -563,3 +563,267 @@ pub fn record_begin(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod performance_tests {
+    use super::*;
+    use crate::{normalize_order_state, PasswordAccount, Vault};
+    use std::{
+        sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn current_rss_kib() -> Option<u64> {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find_map(|line| {
+            line.strip_prefix("VmRSS:")?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+    }
+
+    struct RssSampler {
+        baseline_kib: Option<u64>,
+        peak_kib: Arc<AtomicU64>,
+        stop: Arc<AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    // 性能测试失败时也清理临时目录，避免 100k 账号基线遗留数百 MB 合成数据。
+    struct TempHistoryDir(PathBuf);
+
+    impl Drop for TempHistoryDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl RssSampler {
+        fn start() -> Self {
+            let baseline_kib = current_rss_kib();
+            let peak_kib = Arc::new(AtomicU64::new(baseline_kib.unwrap_or_default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_peak = Arc::clone(&peak_kib);
+            let worker_stop = Arc::clone(&stop);
+            let worker = thread::spawn(move || {
+                while !worker_stop.load(Ordering::Relaxed) {
+                    if let Some(rss) = current_rss_kib() {
+                        worker_peak.fetch_max(rss, Ordering::Relaxed);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            Self {
+                baseline_kib,
+                peak_kib,
+                stop,
+                worker: Some(worker),
+            }
+        }
+
+        fn finish(mut self) -> Option<(u64, u64)> {
+            if let Some(rss) = current_rss_kib() {
+                self.peak_kib.fetch_max(rss, Ordering::Relaxed);
+            }
+            self.stop.store(true, Ordering::Relaxed);
+            self.worker.take()?.join().ok()?;
+            let baseline = self.baseline_kib?;
+            let peak = self.peak_kib.load(Ordering::Relaxed);
+            Some((peak, peak.saturating_sub(baseline)))
+        }
+    }
+
+    fn percentile(samples: &[u128], percentile: usize) -> u128 {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let index = (sorted.len() * percentile).div_ceil(100).saturating_sub(1);
+        sorted[index.min(sorted.len() - 1)]
+    }
+
+    fn history_directory_bytes(path: &Path) -> u64 {
+        fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter_map(|path| fs::metadata(path).ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .sum()
+    }
+
+    fn install_synthetic_history(vault: &mut Vault) -> (usize, usize) {
+        let payload = vault.payload();
+        let base_raw = serde_json::to_vec(&payload).unwrap();
+        let mut changed = payload;
+        changed.accounts[0].note.push_str("history-probe");
+        let changed_raw = serde_json::to_vec(&changed).unwrap();
+        let patch = crate::history_delta::encode(&base_raw, &changed_raw)
+            .expect("合成历史增量应小于完整载荷");
+        let key = vault.key.as_deref().expect("测试保险库应已解锁");
+        let history_dir = entry_dir(&vault.dir);
+        if history_dir.exists() {
+            fs::remove_dir_all(&history_dir).unwrap();
+        }
+        fs::create_dir_all(&history_dir).unwrap();
+
+        let mut index = HistoryIndex::default();
+        index.version = 2;
+        let mut payload_ids = Vec::with_capacity(100);
+        let mut bases = BTreeSet::new();
+        for group in 0..5 {
+            let base_id = Uuid::new_v4().to_string();
+            bases.insert(base_id.clone());
+            let base_cipher = encrypt_with_aad(key, &entry_aad(&base_id), &base_raw).unwrap();
+            fs::write(
+                history_dir.join(entry_file_name(&base_id).unwrap()),
+                base_cipher,
+            )
+            .unwrap();
+
+            for offset in 0..20 {
+                let id = if offset == 0 {
+                    base_id.clone()
+                } else {
+                    Uuid::new_v4().to_string()
+                };
+                if offset > 0 {
+                    let encrypted =
+                        encrypt_with_aad(key, &delta_aad(&id, &base_id), &patch).unwrap();
+                    fs::write(history_dir.join(entry_file_name(&id).unwrap()), encrypted).unwrap();
+                    index.bases.insert(id.clone(), base_id.clone());
+                }
+                let sequence = group * 20 + offset;
+                index.undo.push(HistoryEntryMeta {
+                    id: Uuid::new_v4().to_string(),
+                    title: format!("合成历史 {sequence}"),
+                    created_at_ms: sequence as i64,
+                    payload_id: id.clone(),
+                });
+                payload_ids.push(id);
+            }
+        }
+
+        for sequence in 80..100 {
+            index.snapshots.push(SnapshotEntryMeta {
+                id: Uuid::new_v4().to_string(),
+                created_at_ms: sequence as i64,
+                reason: "合成快照".into(),
+                accounts: vault.data.accounts.len(),
+                folders: 0,
+                passkeys: 0,
+                payload_id: payload_ids[sequence].clone(),
+            });
+        }
+        let history_checkpoint_count = bases.len();
+        let snapshot_checkpoint_count = index
+            .snapshots
+            .iter()
+            .map(|snapshot| {
+                index
+                    .bases
+                    .get(snapshot.effective_payload_id())
+                    .map_or(snapshot.effective_payload_id(), String::as_str)
+            })
+            .collect::<BTreeSet<_>>()
+            .len();
+        vault.history_index = index;
+        (history_checkpoint_count, snapshot_checkpoint_count)
+    }
+
+    #[test]
+    #[ignore = "手动运行 1k/10k/100k 账号满历史可用性扫描性能基线"]
+    fn history_availability_scan_full_history_baseline() {
+        for account_count in [1_000usize, 10_000, 100_000] {
+            let dir = std::env::temp_dir().join(format!(
+                "pass-web-history-scan-benchmark-{}",
+                Uuid::new_v4()
+            ));
+            let _cleanup = TempHistoryDir(dir.clone());
+            let mut vault = Vault::open(dir.clone()).unwrap();
+            vault.data.accounts = (0..account_count)
+                .map(|index| PasswordAccount {
+                    record_id: Some(format!("synthetic-{index}")),
+                    account_id: format!("account-{index}"),
+                    sites: vec![format!("site-{index}.invalid")],
+                    username: format!("user-{index}"),
+                    password: "synthetic-only-password".into(),
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    password_updated_at_ms: 100,
+                    ..Default::default()
+                })
+                .collect();
+            normalize_order_state(&mut vault.data);
+            vault.save().unwrap();
+            let (history_checkpoints, snapshot_checkpoints) = install_synthetic_history(&mut vault);
+            assert_eq!(vault.history_index.undo.len(), 100);
+            assert_eq!(vault.history_index.snapshots.len(), 20);
+            assert_eq!(history_checkpoints, 5);
+            assert_eq!(snapshot_checkpoints, 1);
+            let history_bytes = history_directory_bytes(&entry_dir(&dir));
+
+            let mut history_samples = Vec::with_capacity(7);
+            let mut snapshot_samples = Vec::with_capacity(7);
+            let mut history_rss = Vec::new();
+            let mut snapshot_rss = Vec::new();
+            for round in 0..8 {
+                for (command, samples, rss_samples) in [
+                    (
+                        "get_operation_history",
+                        &mut history_samples,
+                        &mut history_rss,
+                    ),
+                    (
+                        "list_local_snapshots",
+                        &mut snapshot_samples,
+                        &mut snapshot_rss,
+                    ),
+                ] {
+                    let sampler = RssSampler::start();
+                    let started = Instant::now();
+                    let result =
+                        crate::run_local_command(&mut vault, command, serde_json::json!({}))
+                            .unwrap();
+                    let elapsed_us = started.elapsed().as_micros();
+                    let sample_count = if command == "get_operation_history" {
+                        100
+                    } else {
+                        20
+                    };
+                    assert_eq!(result.as_array().unwrap().len(), sample_count);
+                    if round > 0 {
+                        samples.push(elapsed_us);
+                        if let Some((peak_kib, delta_kib)) = sampler.finish() {
+                            rss_samples.push((peak_kib, delta_kib));
+                        }
+                    } else {
+                        let _ = sampler.finish();
+                    }
+                }
+            }
+
+            let max_history_rss = history_rss.iter().map(|sample| sample.1).max();
+            let max_snapshot_rss = snapshot_rss.iter().map(|sample| sample.1).max();
+            let peak_history_rss = history_rss.iter().map(|sample| sample.0).max();
+            let peak_snapshot_rss = snapshot_rss.iter().map(|sample| sample.0).max();
+            println!(
+                "HISTORY_AVAILABILITY_BASELINE accounts={account_count} undo_records=100 snapshots=20 history_records=100 history_checkpoints_per_scan={history_checkpoints} snapshot_records=20 snapshot_checkpoints_per_scan={snapshot_checkpoints} history_p50_us={} history_p95_us={} snapshots_p50_us={} snapshots_p95_us={} history_sampled_peak_rss_kib={} history_sampled_peak_rss_delta_kib={} snapshots_sampled_peak_rss_kib={} snapshots_sampled_peak_rss_delta_kib={} history_directory_bytes={history_bytes}",
+                percentile(&history_samples, 50),
+                percentile(&history_samples, 95),
+                percentile(&snapshot_samples, 50),
+                percentile(&snapshot_samples, 95),
+                peak_history_rss.map_or_else(|| "unavailable".into(), |value| value.to_string()),
+                max_history_rss.map_or_else(|| "unavailable".into(), |value| value.to_string()),
+                peak_snapshot_rss.map_or_else(|| "unavailable".into(), |value| value.to_string()),
+                max_snapshot_rss.map_or_else(|| "unavailable".into(), |value| value.to_string()),
+            );
+        }
+    }
+}

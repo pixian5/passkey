@@ -181,8 +181,9 @@ if systemctl --user is-active --quiet passkey-web.service; then
 fi
 
 backup_path="$(mktemp -d "$root/backups/$(date -u +%Y%m%dT%H%M%SZ)-pre-$release_version.XXXXXX")"
+# 按文件名排除任意层级的实例锁，避免把租户目录锁文件放入备份。
 tar -C "$root" \
-  --exclude='data/pass-web-instance.lock' \
+  --exclude='pass-web-instance.lock' \
   -czf "$backup_path/data-config.tar.gz" data users.json web.env
 gzip -t "$backup_path/data-config.tar.gz"
 (

@@ -91,6 +91,11 @@ container_after="$("${compose[@]}" ps -q pass-web)"
 [[ -n "$container_before" && -n "$container_after" && "$container_before" != "$container_after" ]]
 wait_healthy_at "$test_port"
 check_browser recreate
+if [[ -n "${PASS_WEB_BROWSER_MODULE:-}" ]]; then
+  # 仅在本次临时容器运行浏览器恢复与损坏场景，结束后由 trap 删除数据卷。
+  container_id="$(${compose[@]} ps -q pass-web)"
+  node "$repo_root/scripts/test_pass_web_history_restore_browser.mjs" "$test_port" "$container_id"
+fi
 
 if [[ -n "${PASS_WEB_BROWSER_MODULE:-}" ]]; then
   # 虚拟环境位于项目目录，两个网页端和同步服务仅使用本轮合成数据。

@@ -1975,7 +1975,7 @@
   }
 
   // apps/extension_shared/extension_version.js
-  var PASS_EXTENSION_VERSION = "2.4.5";
+  var PASS_EXTENSION_VERSION = "2.4.7";
 
   // apps/extension_shared/webauthn_diagnostics.js
   var MAX_DIAGNOSTIC_EVENTS = 40;

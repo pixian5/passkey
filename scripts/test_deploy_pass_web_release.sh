@@ -9,12 +9,25 @@ mock_bin="$test_root/mock-bin"
 home_root="$test_root/home"
 root="$home_root/passkey-web"
 old_release="$root/releases/2.3.5-initial"
-mkdir -p "$mock_bin" "$root/incoming" "$root/releases" "$root/backups" "$root/data" "$old_release/dist"
+mkdir -p "$mock_bin" "$root/incoming" "$root/releases" "$root/backups" "$root/data/history" "$root/data/tenants/test-tenant-a/history" "$root/data/tenants/test-tenant-a/nested/cache" "$root/data/tenants/test-tenant-b/history" "$old_release/dist"
 export HOME="$home_root"
 export PASS_WEB_TEST_STATE="$test_root/service-state"
+export PASS_WEB_TEST_MUTATE_HISTORY=0
 export PATH="$mock_bin:$PATH"
 printf 'active\n' > "$PASS_WEB_TEST_STATE"
 printf 'original encrypted vault bytes\n' > "$root/data/pass-web-vault-v1.enc"
+printf 'synthetic encrypted root history index\n' > "$root/data/pass-web-history-index-v1.enc"
+printf 'synthetic encrypted root history entry\n' > "$root/data/history/root-entry.enc"
+printf 'synthetic encrypted tenant A vault\n' > "$root/data/tenants/test-tenant-a/pass-web-vault-v1.enc"
+printf 'synthetic encrypted tenant A history index\n' > "$root/data/tenants/test-tenant-a/pass-web-history-index-v1.enc"
+printf 'synthetic encrypted tenant A history entry\n' > "$root/data/tenants/test-tenant-a/history/tenant-a-entry.enc"
+printf 'synthetic encrypted tenant B vault\n' > "$root/data/tenants/test-tenant-b/pass-web-vault-v1.enc"
+printf 'synthetic encrypted tenant B history index\n' > "$root/data/tenants/test-tenant-b/pass-web-history-index-v1.enc"
+printf 'synthetic encrypted tenant B history entry\n' > "$root/data/tenants/test-tenant-b/history/tenant-b-entry.enc"
+# 根库、租户库和更深目录都放入锁文件，备份必须按文件名递归排除。
+printf 'root lock fixture\n' > "$root/data/pass-web-instance.lock"
+printf 'tenant lock fixture\n' > "$root/data/tenants/test-tenant-a/pass-web-instance.lock"
+printf 'nested lock fixture\n' > "$root/data/tenants/test-tenant-a/nested/cache/pass-web-instance.lock"
 printf '{"users":["test-admin"]}\n' > "$root/users.json"
 printf 'PASS_WEB_REQUIRE_AUTH=1\n' > "$root/web.env"
 # 模拟旧版目录缺少 VERSION：回滚版本必须从运行中的健康接口读取。
@@ -47,6 +60,10 @@ case "${1:-}" in
     fi
     if [[ "${PASS_WEB_TEST_FAIL_VERSION:-}" == "$current_version" ]]; then
       printf 'mutated by failed release\n' > "$HOME/passkey-web/data/pass-web-vault-v1.enc"
+      if [[ "$PASS_WEB_TEST_MUTATE_HISTORY" == 1 ]]; then
+        printf 'mutated history by failed release\n' > "$HOME/passkey-web/data/tenants/test-tenant-a/history/tenant-a-entry.enc"
+        printf 'new history written by failed release\n' > "$HOME/passkey-web/data/tenants/test-tenant-a/history/failed-release-entry.enc"
+      fi
     fi
     ;;
   *)
@@ -131,16 +148,35 @@ tar -xOzf "$first_backup/data-config.tar.gz" data/pass-web-vault-v1.enc \
 cmp "$root/data/pass-web-vault-v1.enc" "$test_root/backup-vault.enc"
 cmp "$root/users.json" <(tar -xOzf "$first_backup/data-config.tar.gz" users.json)
 cmp "$root/web.env" <(tar -xOzf "$first_backup/data-config.tar.gz" web.env)
+if tar -tzf "$first_backup/data-config.tar.gz" | grep -qE '(^|/)pass-web-instance.lock$'; then
+  echo "备份中意外包含某层级的实例锁文件" >&2
+  exit 1
+fi
+# 将备份解到全新的隔离目录，逐项比对所有业务文件和历史载荷。
+restore_probe="$test_root/fresh-restore"
+mkdir -p "$restore_probe"
+tar -xzf "$first_backup/data-config.tar.gz" -C "$restore_probe"
+expected_paths="$(cd "$root" && find data -type f ! -name pass-web-instance.lock | sort)"
+restored_paths="$(cd "$restore_probe" && find data -type f | sort)"
+[[ "$expected_paths" == "$restored_paths" ]]
+while IFS= read -r -d '' source_file; do
+  relative_path="$(realpath --relative-to="$root" "$source_file")"
+  cmp "$source_file" "$restore_probe/$relative_path"
+done < <(find "$root/data" -type f ! -name pass-web-instance.lock -print0)
+cmp "$root/users.json" "$restore_probe/users.json"
+cmp "$root/web.env" "$restore_probe/web.env"
 
 sha_three="3333333333333333333333333333333333333333"
 make_release 2.3.7 "$sha_three"
 export PASS_WEB_TEST_FAIL_VERSION=2.3.7
+export PASS_WEB_TEST_MUTATE_HISTORY=1
 if bash "$repo_root/scripts/deploy_pass_web_release.sh" 2.3.7 "$sha_three" "pass-web-$sha_three.tar.gz" \
   > "$test_root/failure.log" 2>&1; then
   echo "故障注入的版本意外部署成功" >&2
   exit 1
 fi
 unset PASS_WEB_TEST_FAIL_VERSION
+export PASS_WEB_TEST_MUTATE_HISTORY=0
 
 [[ "$(readlink -f "$root/current")" == "$successful_release" ]]
 [[ "$(cat "$root/current/VERSION")" == 2.3.6 ]]
@@ -152,6 +188,9 @@ cmp "$root/web.env" <(printf 'PASS_WEB_REQUIRE_AUTH=1\n')
 failed_data="$(find "$root/backups" -mindepth 3 -maxdepth 3 -type f -path '*/failed-data/pass-web-vault-v1.enc' -print -quit)"
 [[ -n "$failed_data" ]]
 grep -q 'mutated by failed release' "$failed_data"
+grep -q 'mutated history by failed release' "$failed_data/tenants/test-tenant-a/history/tenant-a-entry.enc"
+grep -q 'new history written by failed release' "$failed_data/tenants/test-tenant-a/history/failed-release-entry.enc"
+cmp "$root/data/tenants/test-tenant-a/history/tenant-a-entry.enc" <(printf 'synthetic encrypted tenant A history entry\n')
 grep -q '已恢复版本 2.3.6' "$test_root/failure.log"
 
 echo PASS_PASS_WEB_DEPLOY_BACKUP_AND_ROLLBACK
