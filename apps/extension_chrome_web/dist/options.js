@@ -1,6 +1,6 @@
 (() => {
   // apps/extension_shared/extension_version.js
-  var PASS_EXTENSION_VERSION = "2.4.9";
+  var PASS_EXTENSION_VERSION = "2.5.0";
 
   // core/pass_core/js/sync_policy.js
   var DEFAULT_DEVICE_NAME = "PassDevice";

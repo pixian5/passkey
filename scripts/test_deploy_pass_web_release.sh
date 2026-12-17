@@ -4,6 +4,24 @@ set -Eeuo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/pass-web-deploy-test.XXXXXX")"
 trap 'rm -rf -- "$test_root"' EXIT
+on_test_exit() {
+  local exit_status=$?
+  trap - EXIT
+  if (( exit_status != 0 )); then
+    printf '部署隔离回归失败：line=%s command=%s\n' "\${BASH_LINENO[0]:-unknown}" "\${BASH_COMMAND:-unknown}" >&2
+    find "$test_root" -maxdepth 1 -type f -name '*.log' -print -exec cat {} \; >&2
+  fi
+  rm -rf -- "$test_root"
+  exit "$exit_status"
+}
+trap 'on_test_exit' EXIT
+on_test_error() {
+  local line=$1
+  local command=$2
+  printf '部署隔离回归断言失败：line=%s command=%s\n' "$line" "$command" >&2
+  find "$test_root" -maxdepth 1 -type f -name '*.log' -print -exec cat {} \; >&2
+}
+trap 'on_test_error "$LINENO" "$BASH_COMMAND"' ERR
 
 mock_bin="$test_root/mock-bin"
 home_root="$test_root/home"
