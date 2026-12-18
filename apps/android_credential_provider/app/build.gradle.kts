@@ -17,8 +17,8 @@ android {
         applicationId = "com.pass.credentialprovider"
         minSdk = 34
         targetSdk = 36
-        versionCode = 255
-        versionName = "2.5.5"
+        versionCode = 256
+        versionName = "2.5.6"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         if (nativeEnabled) { externalNativeBuild { cmake { cppFlags += "-std=c++17" } } }
     }

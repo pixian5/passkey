@@ -202,11 +202,14 @@ export PASS_WEB_TEST_MUTATE_HISTORY=0
 grep -q 'original encrypted vault bytes' "$root/data/pass-web-vault-v1.enc"
 cmp "$root/users.json" <(printf '{"users":["test-admin"]}\n')
 cmp "$root/web.env" <(printf 'PASS_WEB_REQUIRE_AUTH=1\n')
-# 备份目录下的 failed-data 文件位于相对深度 3。
-failed_data="$(find "$root/backups" -mindepth 3 -maxdepth 3 -type f -path '*/failed-data/pass-web-vault-v1.enc' -print -quit)"
-[[ -n "$failed_data" ]]
+# 以本次失败发布新增的历史文件定位备份，避免误选先前故障注入留下的 failed-data。
+failed_history="$(find "$root/backups" -mindepth 6 -maxdepth 6 -type f \
+  -path '*/failed-data/tenants/test-tenant-a/history/failed-release-entry.enc' -print -quit)"
+[[ -n "$failed_history" ]]
+failed_data_root="$(dirname "$(dirname "$(dirname "$(dirname "$failed_history")")")")"
+failed_data="$failed_data_root/pass-web-vault-v1.enc"
+[[ -f "$failed_data" ]]
 grep -q 'mutated by failed release' "$failed_data"
-failed_data_root="$(dirname "$failed_data")"
 grep -q 'mutated history by failed release' "$failed_data_root/tenants/test-tenant-a/history/tenant-a-entry.enc"
 grep -q 'new history written by failed release' "$failed_data_root/tenants/test-tenant-a/history/failed-release-entry.enc"
 cmp "$root/data/tenants/test-tenant-a/history/tenant-a-entry.enc" <(printf 'synthetic encrypted tenant A history entry\n')

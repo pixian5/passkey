@@ -148,16 +148,19 @@ fn choose_clocked_json(
     }
 }
 
+// 将字段时钟表及其旧数据回退信息合并为一个来源参数，减少调用处的参数错配。
+struct FieldClockSource<'a> {
+    clocks: &'a BTreeMap<String, FieldClock>,
+    parent_at: i64,
+    device: &'a str,
+}
+
 fn merge_clocked_json_fields(
     result: &mut Value,
     left: &Value,
     right: &Value,
-    left_clocks: &BTreeMap<String, FieldClock>,
-    right_clocks: &BTreeMap<String, FieldClock>,
-    left_parent_at: i64,
-    left_device: &str,
-    right_parent_at: i64,
-    right_device: &str,
+    left_source: FieldClockSource<'_>,
+    right_source: FieldClockSource<'_>,
     fields: &[&str],
 ) {
     let Some(result_map) = result.as_object_mut() else {
@@ -169,19 +172,29 @@ fn merge_clocked_json_fields(
     // 不会因为当前版本只认识部分字段而丢失其时间信息。
     let mut clocks = BTreeMap::new();
     let mut clock_names = BTreeMap::new();
-    for name in left_clocks.keys().chain(right_clocks.keys()) {
+    for name in left_source.clocks.keys().chain(right_source.clocks.keys()) {
         clock_names.insert(name.clone(), ());
     }
     for name in clock_names.keys() {
         if fields.iter().any(|field| *field == name) {
             continue;
         }
-        let winner = match (left_clocks.get(name), right_clocks.get(name)) {
+        let winner = match (left_source.clocks.get(name), right_source.clocks.get(name)) {
             (Some(left_clock), None) => left_clock.clone(),
             (None, Some(right_clock)) => right_clock.clone(),
             _ => {
-                let left_clock = field_clock(left_clocks, name, left_parent_at, left_device);
-                let right_clock = field_clock(right_clocks, name, right_parent_at, right_device);
+                let left_clock = field_clock(
+                    left_source.clocks,
+                    name,
+                    left_source.parent_at,
+                    left_source.device,
+                );
+                let right_clock = field_clock(
+                    right_source.clocks,
+                    name,
+                    right_source.parent_at,
+                    right_source.device,
+                );
                 if left_clock.updated_at_ms > right_clock.updated_at_ms
                     || (left_clock.updated_at_ms == right_clock.updated_at_ms
                         && stable_tie_value(&left_clock.device_name)
@@ -224,15 +237,35 @@ fn merge_clocked_json_fields(
                         .cloned()
                         .unwrap_or(Value::Null);
                     let clock_name = format!("pinnedViews.{}", scope);
-                    let left_clock = if left_clocks.contains_key(&clock_name) {
-                        scoped_field_clock(left_clocks, &clock_name, left_parent_at, left_device)
+                    let left_clock = if left_source.clocks.contains_key(&clock_name) {
+                        scoped_field_clock(
+                            left_source.clocks,
+                            &clock_name,
+                            left_source.parent_at,
+                            left_source.device,
+                        )
                     } else {
-                        field_clock(left_clocks, "pinnedViews", left_parent_at, left_device)
+                        field_clock(
+                            left_source.clocks,
+                            "pinnedViews",
+                            left_source.parent_at,
+                            left_source.device,
+                        )
                     };
-                    let right_clock = if right_clocks.contains_key(&clock_name) {
-                        scoped_field_clock(right_clocks, &clock_name, right_parent_at, right_device)
+                    let right_clock = if right_source.clocks.contains_key(&clock_name) {
+                        scoped_field_clock(
+                            right_source.clocks,
+                            &clock_name,
+                            right_source.parent_at,
+                            right_source.device,
+                        )
                     } else {
-                        field_clock(right_clocks, "pinnedViews", right_parent_at, right_device)
+                        field_clock(
+                            right_source.clocks,
+                            "pinnedViews",
+                            right_source.parent_at,
+                            right_source.device,
+                        )
                     };
                     let (value, clock) = match (left_present, right_present) {
                         (true, false) => (left_value, left_clock),
@@ -240,10 +273,10 @@ fn merge_clocked_json_fields(
                         _ => choose_clocked_json(
                             left_value,
                             left_clock,
-                            left_parent_at,
+                            left_source.parent_at,
                             right_value,
                             right_clock,
-                            right_parent_at,
+                            right_source.parent_at,
                         ),
                     };
                     if !value.is_null() {
@@ -259,14 +292,24 @@ fn merge_clocked_json_fields(
                             .and_then(|map| map.get(*field))
                             .cloned()
                             .unwrap_or(Value::Null),
-                        field_clock(left_clocks, field, left_parent_at, left_device),
-                        left_parent_at,
+                        field_clock(
+                            left_source.clocks,
+                            field,
+                            left_source.parent_at,
+                            left_source.device,
+                        ),
+                        left_source.parent_at,
                         right_map
                             .and_then(|map| map.get(*field))
                             .cloned()
                             .unwrap_or(Value::Null),
-                        field_clock(right_clocks, field, right_parent_at, right_device),
-                        right_parent_at,
+                        field_clock(
+                            right_source.clocks,
+                            field,
+                            right_source.parent_at,
+                            right_source.device,
+                        ),
+                        right_source.parent_at,
                     )
                     .1,
                 );
@@ -283,11 +326,21 @@ fn merge_clocked_json_fields(
             .unwrap_or(Value::Null);
         let (value, clock) = choose_clocked_json(
             left_value,
-            field_clock(left_clocks, field, left_parent_at, left_device),
-            left_parent_at,
+            field_clock(
+                left_source.clocks,
+                field,
+                left_source.parent_at,
+                left_source.device,
+            ),
+            left_source.parent_at,
             right_value,
-            field_clock(right_clocks, field, right_parent_at, right_device),
-            right_parent_at,
+            field_clock(
+                right_source.clocks,
+                field,
+                right_source.parent_at,
+                right_source.device,
+            ),
+            right_source.parent_at,
         );
         result_map.insert((*field).to_string(), value);
         clocks.insert((*field).to_string(), clock);
@@ -307,7 +360,7 @@ fn stamp_entity_fields<T: serde::Serialize>(
     device_name: &str,
 ) {
     let before_value = before.and_then(|value| serde_json::to_value(value).ok());
-    let after_value = serde_json::to_value(&*after).unwrap_or(Value::Null);
+    let after_value = serde_json::to_value(after).unwrap_or(Value::Null);
     let before_map = before_value.as_ref().and_then(Value::as_object);
     let after_map = after_value.as_object();
     for field in fields {
@@ -1005,12 +1058,16 @@ fn merge_same_account(lhs: PasswordAccount, rhs: PasswordAccount) -> PasswordAcc
         &mut merged_json,
         &left_json,
         &right_json,
-        &left.field_clocks,
-        &right.field_clocks,
-        left.updated_at_ms,
-        &left.last_operated_device_name,
-        right.updated_at_ms,
-        &right.last_operated_device_name,
+        FieldClockSource {
+            clocks: &left.field_clocks,
+            parent_at: left.updated_at_ms,
+            device: &left.last_operated_device_name,
+        },
+        FieldClockSource {
+            clocks: &right.field_clocks,
+            parent_at: right.updated_at_ms,
+            device: &right.last_operated_device_name,
+        },
         &[
             "canonicalSite",
             "usernameAtCreate",
@@ -1169,12 +1226,16 @@ fn merge_same_passkey(lhs: Passkey, rhs: Passkey) -> Passkey {
         &mut merged_json,
         &left_json,
         &right_json,
-        &left.field_clocks,
-        &right.field_clocks,
-        left_updated,
-        "passkey",
-        right_updated,
-        "passkey",
+        FieldClockSource {
+            clocks: &left.field_clocks,
+            parent_at: left_updated,
+            device: "passkey",
+        },
+        FieldClockSource {
+            clocks: &right.field_clocks,
+            parent_at: right_updated,
+            device: "passkey",
+        },
         &[
             "rpId",
             "userName",
@@ -1352,12 +1413,16 @@ fn finish_folder_merge(
         &mut merged_json,
         &left_json,
         &right_json,
-        &left.field_clocks,
-        &right.field_clocks,
-        left_updated_at,
-        &left.regular_order_updated_device_name,
-        right_updated_at,
-        &right.regular_order_updated_device_name,
+        FieldClockSource {
+            clocks: &left.field_clocks,
+            parent_at: left_updated_at,
+            device: &left.regular_order_updated_device_name,
+        },
+        FieldClockSource {
+            clocks: &right.field_clocks,
+            parent_at: right_updated_at,
+            device: &right.regular_order_updated_device_name,
+        },
         if merged.id == FIXED_NEW_ACCOUNT_FOLDER_ID {
             &["matchedSites", "autoAddMatchingSites"]
         } else {
